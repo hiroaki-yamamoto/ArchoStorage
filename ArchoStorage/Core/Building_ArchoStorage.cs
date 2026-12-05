@@ -745,9 +745,29 @@ namespace ArchoStorage.Core
     /// <inheritdoc />
     public override IEnumerable<Gizmo> GetGizmos()
     {
-      foreach (Gizmo g in base.GetGizmos())
+      using (IEnumerator<Gizmo> baseEnumerator = base.GetGizmos().GetEnumerator())
       {
-        yield return g;
+        while (true)
+        {
+          bool moved;
+          using (StoredThingGizmoPolicy.BeginSuppressScope())
+          {
+            moved = baseEnumerator.MoveNext();
+          }
+
+          if (!moved)
+          {
+            break;
+          }
+
+          Gizmo g = baseEnumerator.Current;
+          if (StoredThingGizmoPolicy.ShouldFilterGizmo(g is Command_SelectStorage))
+          {
+            continue;
+          }
+
+          yield return g;
+        }
       }
 
       EnsureAssetsLoaded();

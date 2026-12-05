@@ -1,5 +1,7 @@
+using System;
 using System.Collections.Generic;
 using ArchoStorage.Core;
+using ArchoStorage.Domain;
 using HarmonyLib;
 using RimWorld;
 using UnityEngine;
@@ -168,6 +170,19 @@ namespace ArchoStorage.Patches
     public static bool Selector_SelectInternal_Prefix(object obj)
     {
       return obj is not Thing t || !MapComponent_ArchoStorageRegistry.IsStoredItem(t);
+    }
+
+    [HarmonyPatch(typeof(SlotGroup), nameof(SlotGroup.HeldThings), MethodType.Getter)]
+    [HarmonyPrefix]
+    public static bool SlotGroup_HeldThings_Prefix(SlotGroup __instance, ref IEnumerable<Thing> __result)
+    {
+      if (StoredThingGizmoPolicy.ShouldSuppressSlotGroupHeldThings(__instance?.parent is Building_ArchoStorage))
+      {
+        __result = Array.Empty<Thing>();
+        return false;
+      }
+
+      return true;
     }
 
     // --- Cryo-Stasis Refrigeration Halting Rot & Temperature Damage ---
