@@ -266,10 +266,8 @@ namespace ArchoStorage.Core
         // Key may have mutated (e.g., rot stage or HP) while on cell; sync from live map cells.
         ReconcileStateFromMapCells(Map);
       }
-      else
-      {
-        TryForceWealthRecount(Map);
-      }
+
+      RequestDeferredAccounting(Map, ItemWealthEventKind.TransferOrMutate, resourceCountsChanged: true);
     }
 
     /// <summary>
@@ -304,7 +302,7 @@ namespace ArchoStorage.Core
         _catalog.SyncBucketFromLiveItems(key);
       }
 
-      NotifyMapAccountingChanged(map);
+      RequestDeferredAccounting(map, ItemWealthEventKind.TransferOrMutate, resourceCountsChanged: true);
     }
 
     /// <summary>
@@ -324,7 +322,7 @@ namespace ArchoStorage.Core
         DetachExtractedThings(extracted);
       }
 
-      NotifyMapAccountingChanged(Map);
+      RequestDeferredAccounting(Map, ItemWealthEventKind.TransferOrMutate, resourceCountsChanged: true);
       return extracted;
     }
 
@@ -347,7 +345,7 @@ namespace ArchoStorage.Core
         DetachExtractedThings(extracted);
       }
 
-      NotifyMapAccountingChanged(Map);
+      RequestDeferredAccounting(Map, ItemWealthEventKind.TransferOrMutate, resourceCountsChanged: true);
       return extracted;
     }
 
@@ -477,10 +475,8 @@ namespace ArchoStorage.Core
       {
         ReconcileStateFromMapCells(Map);
       }
-      else
-      {
-        TryForceWealthRecount(Map);
-      }
+
+      RequestDeferredAccounting(Map, ItemWealthEventKind.TransferOrMutate, resourceCountsChanged: true);
     }
 
     /// <summary>
@@ -501,7 +497,7 @@ namespace ArchoStorage.Core
       }
 
       RebuildCatalogFromInnerContainer();
-      NotifyMapAccountingChanged(Map);
+      RequestDeferredAccounting(Map, ItemWealthEventKind.TransferOrMutate, resourceCountsChanged: true);
     }
 
     /// <inheritdoc />
@@ -922,7 +918,7 @@ namespace ArchoStorage.Core
 
       if (changed)
       {
-        TryForceWealthRecount(Map);
+        RequestDeferredAccounting(Map, ItemWealthEventKind.PerishedOrDestroyed, resourceCountsChanged: true);
       }
     }
 
@@ -1117,18 +1113,71 @@ namespace ArchoStorage.Core
       }
     }
 
+    private void RequestDeferredAccounting(
+      Map? map,
+      ItemWealthEventKind wealthEventKind,
+      bool resourceCountsChanged)
+    {
+      if (map == null)
+      {
+        return;
+      }
+
+      bool requestWealth = MapAccountingCoordinator.ShouldRequestWealthRecount(
+        wealthEventKind,
+        _wealthCountEnabled);
+      if (!requestWealth && !resourceCountsChanged)
+      {
+        return;
+      }
+
+      MapComponent_ArchoStorageRegistry.GetForMap(map)?.RequestDeferredAccounting(
+        requestWealth,
+        resourceCountsChanged);
+    }
+
     private static void NotifyMapAccountingChanged(Map? map)
     {
-      TryForceWealthRecount(map);
-      map?.resourceCounter?.UpdateResourceCounts();
+      if (map == null)
+      {
+        return;
+      }
+
+      bool flushedWealth = TryForceWealthRecountCore(map);
+      bool flushedResources = false;
+      if (map.resourceCounter != null)
+      {
+        map.resourceCounter.UpdateResourceCounts();
+        flushedResources = true;
+      }
+
+      if (flushedWealth || flushedResources)
+      {
+        MapComponent_ArchoStorageRegistry.GetForMap(map)?.RecordImmediateAccountingFlush(
+          flushedWealth,
+          flushedResources);
+      }
     }
 
     private static void TryForceWealthRecount(Map? map)
     {
+      if (TryForceWealthRecountCore(map))
+      {
+        MapComponent_ArchoStorageRegistry.GetForMap(map)?.RecordImmediateAccountingFlush(
+          wealth: true,
+          resourceCounts: false);
+      }
+    }
+
+    private static bool TryForceWealthRecountCore(Map? map)
+    {
       if (map?.wealthWatcher != null && Current.ProgramState == ProgramState.Playing)
       {
         map.wealthWatcher.ForceRecount(allowDuringInit: false);
+        return true;
       }
+
+      return false;
     }
 
     private readonly struct ReconcileScope : IDisposable

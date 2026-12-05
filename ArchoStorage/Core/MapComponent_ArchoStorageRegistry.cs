@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using ArchoStorage.Domain;
 using Verse;
 
 namespace ArchoStorage.Core
@@ -14,6 +15,7 @@ namespace ArchoStorage.Core
 
     private readonly object _syncRoot = new();
     private readonly HashSet<Building_ArchoStorage> _buildings = new();
+    private readonly MapAccountingCoordinator _accounting = new();
     private volatile Building_ArchoStorage?[]? _storageByCell;
     private volatile Building_ArchoStorage[] _spawnedSnapshot = Array.Empty<Building_ArchoStorage>();
     private volatile int _spawnedBuildingCount;
@@ -45,6 +47,45 @@ namespace ArchoStorage.Core
           b.OnMapLoadFinalized();
         }
       }
+    }
+
+    /// <inheritdoc />
+    public override void MapComponentTick()
+    {
+      base.MapComponentTick();
+
+      if (!_accounting.HasPendingUpdates || map == null || Current.ProgramState != ProgramState.Playing)
+      {
+        return;
+      }
+
+      int currentTick = Find.TickManager?.TicksGame ?? 0;
+      AccountingFlushRequest flush = _accounting.ConsumeReadyFlushes(currentTick);
+      if (flush.FlushWealth && map.wealthWatcher != null)
+      {
+        map.wealthWatcher.ForceRecount(allowDuringInit: false);
+      }
+
+      if (flush.FlushResourceCounts)
+      {
+        map.resourceCounter?.UpdateResourceCounts();
+      }
+    }
+
+    /// <summary>
+    /// Schedules a batched, cooldown-debounced wealth and/or resource-count refresh.
+    /// </summary>
+    public void RequestDeferredAccounting(bool wealth, bool resourceCounts)
+    {
+      _accounting.RequestDeferred(wealth, resourceCounts);
+    }
+
+    /// <summary>
+    /// Records that an immediate wealth and/or resource-count refresh was already executed.
+    /// </summary>
+    public void RecordImmediateAccountingFlush(bool wealth, bool resourceCounts)
+    {
+      _accounting.RecordImmediateFlush(Find.TickManager?.TicksGame ?? 0, wealth, resourceCounts);
     }
 
     /// <summary>
