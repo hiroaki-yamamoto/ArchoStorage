@@ -52,7 +52,7 @@
       <repairable>false</repairable>
       <preventDeteriorationOnTop>true</preventDeteriorationOnTop>
       <ignoreStoredThingsBeauty>true</ignoreStoredThingsBeauty>
-      <maxItemsInCell>256</maxItemsInCell>
+      <maxItemsInCell>100000</maxItemsInCell>
       <blueprintClass>Blueprint_Storage</blueprintClass>
       <storageGroupTag>ArchoStorage</storageGroupTag>
       <fixedStorageSettings>

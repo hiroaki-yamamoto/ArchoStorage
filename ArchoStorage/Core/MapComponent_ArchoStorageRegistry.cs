@@ -13,67 +13,35 @@ namespace ArchoStorage.Core
   /// </summary>
   public sealed class MapComponent_ArchoStorageRegistry : MapComponent
   {
-    private static readonly ConditionalWeakTable<ListerThings, Map> ListerToMap = new();
+    private static readonly ConditionalWeakTable<Map, MapComponent_ArchoStorageRegistry> MapCache = new();
 
     private readonly object _syncRoot = new();
     private readonly HashSet<Building_ArchoStorage> _buildings = new();
+    private Building_ArchoStorage?[]? _storageByCell;
+    private volatile int _spawnedBuildingCount;
 
     /// <summary>
     /// Initializes a new <see cref="MapComponent_ArchoStorageRegistry"/> for <paramref name="map"/>.
     /// </summary>
     public MapComponent_ArchoStorageRegistry(Map map) : base(map)
     {
-      if (map?.listerThings != null)
+      if (map != null)
       {
-        ListerToMap.AddOrUpdate(map.listerThings, map);
+        MapCache.AddOrUpdate(map, this);
       }
     }
 
-    /// <summary>
-    /// Resolves the owning <see cref="Map"/> for <paramref name="lister"/> in O(1) amortized.
-    /// </summary>
-    public static Map? ResolveMapForLister(ListerThings? lister)
+    /// <summary>True if at least one spawned ArchoStorage core is currently registered on this map.</summary>
+    public bool HasSpawnedBuildings => _spawnedBuildingCount > 0;
+
+    /// <inheritdoc />
+    public override void FinalizeInit()
     {
-      if (lister == null)
+      base.FinalizeInit();
+      List<Building_ArchoStorage> buildings = GetSpawnedBuildings();
+      for (int i = 0; i < buildings.Count; i++)
       {
-        return null;
-      }
-
-      if (ListerToMap.TryGetValue(lister, out Map? cached))
-      {
-        return cached;
-      }
-
-      List<Map>? maps = Find.Maps;
-      if (maps != null)
-      {
-        for (int i = 0; i < maps.Count; i++)
-        {
-          Map m = maps[i];
-          if (m?.listerThings == lister)
-          {
-            ListerToMap.AddOrUpdate(lister, m);
-            return m;
-          }
-        }
-      }
-
-      return null;
-    }
-
-    /// <summary>
-    /// Appends <paramref name="extras"/> after <paramref name="original"/> lazily.
-    /// </summary>
-    internal static IEnumerable<Thing> AppendExtras(IEnumerable<Thing> original, List<Thing> extras)
-    {
-      foreach (Thing t in original)
-      {
-        yield return t;
-      }
-
-      for (int i = 0; i < extras.Count; i++)
-      {
-        yield return extras[i];
+        buildings[i].OnMapLoadFinalized();
       }
     }
 
@@ -87,14 +55,104 @@ namespace ArchoStorage.Core
         return null;
       }
 
+      if (MapCache.TryGetValue(map, out MapComponent_ArchoStorageRegistry? cached))
+      {
+        return cached;
+      }
+
       MapComponent_ArchoStorageRegistry? comp = map.GetComponent<MapComponent_ArchoStorageRegistry>();
       if (comp == null)
       {
         comp = new MapComponent_ArchoStorageRegistry(map);
         map.components.Add(comp);
       }
+      else
+      {
+        MapCache.AddOrUpdate(map, comp);
+      }
 
       return comp;
+    }
+
+    /// <summary>
+    /// Looks up the spawned <see cref="Building_ArchoStorage"/> occupying <paramref name="cell"/>
+    /// on <paramref name="map"/> in O(1) lock-free array lookup.
+    /// </summary>
+    public static Building_ArchoStorage? TryGetStorageAt(Map? map, IntVec3 cell)
+    {
+      if (map == null || !cell.IsValid)
+      {
+        return null;
+      }
+
+      MapComponent_ArchoStorageRegistry? registry = GetForMap(map);
+      return registry?.TryGetStorageAtCell(cell);
+    }
+
+    /// <summary>
+    /// Looks up the spawned <see cref="Building_ArchoStorage"/> occupying <paramref name="cell"/>
+    /// on this map in O(1) lock-free array lookup.
+    /// </summary>
+    public Building_ArchoStorage? TryGetStorageAtCell(IntVec3 cell)
+    {
+      if (_spawnedBuildingCount == 0 || !cell.IsValid)
+      {
+        return null;
+      }
+
+      Building_ArchoStorage?[]? grid = _storageByCell;
+      if (grid == null || map?.cellIndices == null)
+      {
+        return null;
+      }
+
+      int idx = map.cellIndices.CellToIndex(cell);
+      return (uint)idx < (uint)grid.Length ? grid[idx] : null;
+    }
+
+    /// <summary>
+    /// Returns true if <paramref name="thing"/> is a spawned item currently resting
+    /// inside any spawned <see cref="Building_ArchoStorage"/> footprint on its map.
+    /// </summary>
+    public static bool IsStoredItem(Thing? thing)
+    {
+      if (thing == null || !thing.Spawned || thing.Destroyed || thing.def.category != ThingCategory.Item)
+      {
+        return false;
+      }
+
+      return TryGetStorageAt(thing.Map, thing.Position) != null;
+    }
+
+    /// <summary>
+    /// Resolves the <see cref="Building_ArchoStorage"/> owning <paramref name="thing"/>,
+    /// whether spawned on the storage cells or temporarily held inside the minified inner container.
+    /// </summary>
+    public static bool TryGetOwningStorage(
+      Thing? thing,
+      Map? mapHint,
+      out Building_ArchoStorage? storage)
+    {
+      storage = null;
+      if (thing == null || thing.Destroyed)
+      {
+        return false;
+      }
+
+      if (thing.Spawned)
+      {
+        Map? targetMap = thing.Map ?? mapHint;
+        storage = TryGetStorageAt(targetMap, thing.Position);
+        return storage != null && storage.Spawned && !storage.Destroyed;
+      }
+
+      if (thing.ParentHolder is Building_ArchoStorage holder && holder.Spawned && !holder.Destroyed)
+      {
+        storage = holder;
+        return true;
+      }
+
+      return false;
     }
 
     /// <summary>
@@ -110,6 +168,8 @@ namespace ArchoStorage.Core
       lock (_syncRoot)
       {
         _buildings.Add(building);
+        _spawnedBuildingCount = _buildings.Count;
+        SetBuildingCellsUnlocked(building, building);
       }
     }
 
@@ -126,6 +186,52 @@ namespace ArchoStorage.Core
       lock (_syncRoot)
       {
         _buildings.Remove(building);
+        _spawnedBuildingCount = _buildings.Count;
+        SetBuildingCellsUnlocked(building, null, onlyIfOwnedBy: building);
+      }
+    }
+
+    private void SetBuildingCellsUnlocked(
+      Building_ArchoStorage building,
+      Building_ArchoStorage? value,
+      Building_ArchoStorage? onlyIfOwnedBy = null)
+    {
+      if (map?.cellIndices == null)
+      {
+        return;
+      }
+
+      int totalCells = map.cellIndices.NumGridCells;
+      if (totalCells <= 0)
+      {
+        return;
+      }
+
+      if (_storageByCell == null || _storageByCell.Length != totalCells)
+      {
+        if (value == null)
+        {
+          return;
+        }
+
+        _storageByCell = new Building_ArchoStorage?[totalCells];
+      }
+
+      foreach (IntVec3 cell in building.OccupiedRect())
+      {
+        if (!cell.InBounds(map))
+        {
+          continue;
+        }
+
+        int idx = map.cellIndices.CellToIndex(cell);
+        if ((uint)idx < (uint)_storageByCell.Length)
+        {
+          if (onlyIfOwnedBy == null || ReferenceEquals(_storageByCell[idx], onlyIfOwnedBy))
+          {
+            _storageByCell[idx] = value;
+          }
+        }
       }
     }
 
@@ -168,154 +274,6 @@ namespace ArchoStorage.Core
       }
 
       return total > float.MaxValue ? float.MaxValue : (float)total;
-    }
-
-    /// <summary>
-    /// Adds stored item counts from all spawned ArchoStorage buildings into
-    /// RimWorld's <see cref="ResourceCounter"/> dictionary.
-    /// </summary>
-    public void PopulateResourceCounts(Dictionary<ThingDef, int> countedAmounts)
-    {
-      if (countedAmounts == null)
-      {
-        return;
-      }
-
-      List<Building_ArchoStorage> buildings = GetSpawnedBuildings();
-      for (int i = 0; i < buildings.Count; i++)
-      {
-        Building_ArchoStorage b = buildings[i];
-        IReadOnlyList<string> defNames = b.Catalog.GetStoredDefNames();
-        for (int j = 0; j < defNames.Count; j++)
-        {
-          string defName = defNames[j];
-          ThingDef? def = DefDatabase<ThingDef>.GetNamedSilentFail(defName);
-          if (def == null || !def.CountAsResource)
-          {
-            continue;
-          }
-
-          long stored = b.Catalog.GetTotalCountByDef(defName);
-          if (stored <= 0)
-          {
-            continue;
-          }
-
-          countedAmounts.TryGetValue(def, out int existing);
-          long combined = existing + stored;
-          countedAmounts[def] = combined > int.MaxValue ? int.MaxValue : (int)combined;
-        }
-      }
-    }
-
-    /// <summary>
-    /// Returns the total unreserved count of <paramref name="def"/> across all
-    /// spawned player-accessible ArchoStorage cores on this map.
-    /// </summary>
-    public long GetAvailableCountByDef(ThingDef def)
-    {
-      if (def == null)
-      {
-        return 0;
-      }
-
-      long total = 0;
-      List<Building_ArchoStorage> buildings = GetSpawnedBuildings();
-      for (int i = 0; i < buildings.Count; i++)
-      {
-        Building_ArchoStorage b = buildings[i];
-        if (b.Faction == null || b.Faction == Faction.OfPlayer)
-        {
-          total += b.Catalog.GetAvailableCountByDef(def.defName);
-        }
-      }
-
-      return total;
-    }
-
-    /// <summary>
-    /// Appends stored items matching optional <paramref name="groupFilter"/> and
-    /// <paramref name="validator"/> across all spawned ArchoStorage cores on this map.
-    /// </summary>
-    public void CollectMatchingItems(
-      ThingRequestGroup? groupFilter,
-      Predicate<Thing>? validator,
-      List<Thing> output)
-    {
-      if (output == null)
-      {
-        return;
-      }
-
-      ThingRequest? req = groupFilter.HasValue && groupFilter.Value != ThingRequestGroup.Everything
-        ? ThingRequest.ForGroup(groupFilter.Value)
-        : null;
-
-      List<Building_ArchoStorage> buildings = GetSpawnedBuildings();
-      for (int i = 0; i < buildings.Count; i++)
-      {
-        Building_ArchoStorage b = buildings[i];
-        IReadOnlyList<StorageBucketItems<Thing>> buckets = b.Catalog.GetBucketsWithItems(respectReservations: false);
-        for (int j = 0; j < buckets.Count; j++)
-        {
-          StorageBucketItems<Thing> bucket = buckets[j];
-          if (req.HasValue && !req.Value.Accepts(bucket.Representative))
-          {
-            continue;
-          }
-
-          IReadOnlyList<Thing> items = bucket.Items;
-          for (int k = 0; k < items.Count; k++)
-          {
-            Thing item = items[k];
-            if (item != null && !item.Destroyed && (validator == null || validator(item)))
-            {
-              output.Add(item);
-            }
-          }
-        }
-      }
-    }
-
-    /// <summary>
-    /// Enumerates representative stored items matching <paramref name="request"/>
-    /// across all spawned ArchoStorage cores on this map.
-    /// </summary>
-    public IEnumerable<Thing> EnumerateMatchingItems(ThingRequest request)
-    {
-      List<Building_ArchoStorage> buildings = GetSpawnedBuildings();
-      for (int i = 0; i < buildings.Count; i++)
-      {
-        Building_ArchoStorage b = buildings[i];
-        if (!b.Spawned || b.Destroyed)
-        {
-          continue;
-        }
-
-        if (request.singleDef != null)
-        {
-          var snaps = b.Catalog.GetSnapshotsByDef(request.singleDef.defName);
-          for (int j = 0; j < snaps.Count; j++)
-          {
-            if (snaps[j].AvailableCount > 0)
-            {
-              yield return snaps[j].Representative;
-            }
-          }
-        }
-        else
-        {
-          var snaps = b.Catalog.GetSnapshots();
-          for (int j = 0; j < snaps.Count; j++)
-          {
-            Thing rep = snaps[j].Representative;
-            if (snaps[j].AvailableCount > 0 && request.Accepts(rep))
-            {
-              yield return rep;
-            }
-          }
-        }
-      }
     }
   }
 }

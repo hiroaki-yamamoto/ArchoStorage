@@ -8,16 +8,25 @@ using Verse;
 namespace ArchoStorage.Patches
 {
   /// <summary>
-  /// Harmony patches integrating ArchoStorage into RimWorld's colony wealth calculation,
-  /// resource counter HUD, and internal refrigeration temperature/suspension checks.
+  /// Harmony patches integrating ArchoStorage into colony wealth calculation in O(B)
+  /// (excluding stored map-cell items from per-item MarketValue traversal and adding cached
+  /// totals only when Wealth Count is enabled) and handling refrigerated container states.
   /// </summary>
   [HarmonyPatch]
   public static class WealthAndResourcePatches
   {
+    [ThreadStatic]
+    private static Map? _wealthCalcMap;
+
+    [ThreadStatic]
+    private static MapComponent_ArchoStorageRegistry? _wealthCalcRegistry;
+
+    [ThreadStatic]
+    private static List<Thing>? _filteredHaulablesBuffer;
+
     /// <summary>
     /// Prevents <see cref="WealthWatcher.CalculateWealthItems"/> from recursively walking
-    /// up to 50,000+ stored items inside <see cref="Building_ArchoStorage"/> (both when
-    /// spawned on the map and when wrapped inside a <see cref="MinifiedThing"/>).
+    /// stashed items inside <see cref="Building_ArchoStorage"/> (e.g., when minified).
     /// </summary>
     [HarmonyPatch(typeof(WealthWatcher), nameof(WealthWatcher.WealthItemsFilter))]
     [HarmonyPrefix]
@@ -36,6 +45,85 @@ namespace ArchoStorage.Patches
       }
 
       return true;
+    }
+
+    /// <summary>
+    /// Marks the active map during <see cref="WealthWatcher.CalculateWealthItems"/> so
+    /// <see cref="ListerThings.ThingsInGroup"/> skips per-item market value evaluation
+    /// on items resting inside spawned <see cref="Building_ArchoStorage"/> cores.
+    /// </summary>
+    [HarmonyPatch(typeof(WealthWatcher), "CalculateWealthItems")]
+    [HarmonyPrefix]
+    public static void CalculateWealthItems_Prefix(Map ___map)
+    {
+      if (___map == null)
+      {
+        return;
+      }
+
+      MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.GetForMap(___map);
+      if (registry != null && registry.HasSpawnedBuildings)
+      {
+        _wealthCalcMap = ___map;
+        _wealthCalcRegistry = registry;
+      }
+    }
+
+    /// <summary>
+    /// Clears wealth calculation context even if an exception occurs.
+    /// </summary>
+    [HarmonyPatch(typeof(WealthWatcher), "CalculateWealthItems")]
+    [HarmonyFinalizer]
+    public static void CalculateWealthItems_Finalizer()
+    {
+      _wealthCalcMap = null;
+      _wealthCalcRegistry = null;
+    }
+
+    /// <summary>
+    /// Filters out items resting on <see cref="Building_ArchoStorage"/> cells during
+    /// <see cref="WealthWatcher.CalculateWealthItems"/> so they are counted once via
+    /// cached <see cref="Building_ArchoStorage.Catalog"/> totals according to each
+    /// building's Wealth Count switch.
+    /// </summary>
+    [HarmonyPatch(typeof(ListerThings), nameof(ListerThings.ThingsInGroup))]
+    [HarmonyPostfix]
+    public static void ThingsInGroup_WealthFilter_Postfix(
+      ListerThings __instance,
+      ThingRequestGroup group,
+      ref List<Thing> __result)
+    {
+      Map? map = _wealthCalcMap;
+      MapComponent_ArchoStorageRegistry? registry = _wealthCalcRegistry;
+      if (map == null
+        || registry == null
+        || group != ThingRequestGroup.HaulableEver
+        || __instance != map.listerThings
+        || __result == null
+        || __result.Count == 0)
+      {
+        return;
+      }
+
+      List<Thing> buffer = _filteredHaulablesBuffer ??= new List<Thing>();
+      buffer.Clear();
+      for (int i = 0; i < __result.Count; i++)
+      {
+        Thing t = __result[i];
+        if (t == null)
+        {
+          continue;
+        }
+
+        if (t.Spawned && registry.TryGetStorageAtCell(t.Position) != null)
+        {
+          continue;
+        }
+
+        buffer.Add(t);
+      }
+
+      __result = buffer;
     }
 
     /// <summary>
@@ -71,25 +159,7 @@ namespace ArchoStorage.Patches
     }
 
     /// <summary>
-    /// Includes items stored inside spawned <see cref="Building_ArchoStorage"/> cores
-    /// in RimWorld's left-side <see cref="ResourceCounter"/> readout.
-    /// </summary>
-    [HarmonyPatch(typeof(ResourceCounter), nameof(ResourceCounter.UpdateResourceCounts))]
-    [HarmonyPostfix]
-    public static void UpdateResourceCounts_Postfix(
-      Map ___map,
-      Dictionary<ThingDef, int> ___countedAmounts)
-    {
-      if (___map == null || ___countedAmounts == null)
-      {
-        return;
-      }
-
-      MapComponent_ArchoStorageRegistry.GetForMap(___map)?.PopulateResourceCounts(___countedAmounts);
-    }
-
-    /// <summary>
-    /// Reports stored contents as suspended while <see cref="Building_ArchoStorage"/>
+    /// Reports stashed contents as suspended while <see cref="Building_ArchoStorage"/>
     /// is actively refrigerating.
     /// </summary>
     [HarmonyPatch(typeof(ThingOwnerUtility), nameof(ThingOwnerUtility.ContentsSuspended))]
@@ -103,7 +173,7 @@ namespace ArchoStorage.Patches
     }
 
     /// <summary>
-    /// Provides a cryo-stasis fixed temperature (-10 C) for UI inspection of stored
+    /// Provides a cryo-stasis fixed temperature (-10 C) for UI inspection of stashed
     /// perishables when refrigeration is active.
     /// </summary>
     [HarmonyPatch(typeof(ThingOwnerUtility), nameof(ThingOwnerUtility.TryGetFixedTemperature))]

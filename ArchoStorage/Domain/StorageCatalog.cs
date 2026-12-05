@@ -259,7 +259,56 @@ namespace ArchoStorage.Domain
 
       lock (_syncRoot)
       {
-        return AddUnlocked(item, key, isPerishable, count, unitValue, stackLimit);
+        return AddUnlocked(item, key, isPerishable, count, unitValue, stackLimit, allowMerge: true);
+      }
+    }
+
+    /// <summary>
+    /// Registers an already-placed live item instance on the map without attempting to
+    /// merge it into another stack, preserving distinct per-cell objects (e.g., 4 stacks on 2x2 cells).
+    /// Returns false if the exact instance is already registered in this bucket.
+    /// </summary>
+    public bool RegisterPlacedItem(TItem item, ItemGroupKey key, bool isPerishable)
+    {
+      if (item is null)
+      {
+        throw new ArgumentNullException(nameof(item));
+      }
+
+      int count = _adapter.GetStackCount(item);
+      if (count <= 0)
+      {
+        return false;
+      }
+
+      double unitValue = _adapter.GetUnitMarketValue(item);
+      int stackLimit = _adapter.GetStackLimit(item);
+
+      lock (_syncRoot)
+      {
+        if (_buckets.TryGetValue(key, out Bucket? existingBucket) && existingBucket.Items.Contains(item))
+        {
+          return false;
+        }
+
+        AddUnlocked(item, key, isPerishable, count, unitValue, stackLimit, allowMerge: false);
+        return true;
+      }
+    }
+
+    /// <summary>
+    /// Returns a snapshot copy of all item instances currently in the bucket for <paramref name="key"/>.
+    /// </summary>
+    public IReadOnlyList<TItem> GetBucketItems(ItemGroupKey key)
+    {
+      lock (_syncRoot)
+      {
+        if (!_buckets.TryGetValue(key, out Bucket? bucket) || bucket.Items.Count == 0)
+        {
+          return Array.Empty<TItem>();
+        }
+
+        return new List<TItem>(bucket.Items);
       }
     }
 
@@ -398,7 +447,9 @@ namespace ArchoStorage.Domain
     /// Rebuilds all item buckets from <paramref name="items"/> while preserving valid
     /// active virtual reservations (clamping or removing any whose backing items shrank or vanished).
     /// </summary>
-    public void RebuildPreservingReservations(IEnumerable<(TItem Item, ItemGroupKey Key, bool IsPerishable)> items)
+    public void RebuildPreservingReservations(
+      IEnumerable<(TItem Item, ItemGroupKey Key, bool IsPerishable)> items,
+      bool allowMerge = true)
     {
       if (items is null)
       {
@@ -428,7 +479,7 @@ namespace ArchoStorage.Domain
 
           double unitValue = _adapter.GetUnitMarketValue(item);
           int stackLimit = _adapter.GetStackLimit(item);
-          AddUnlocked(item, key, isPerishable, count, unitValue, stackLimit);
+          AddUnlocked(item, key, isPerishable, count, unitValue, stackLimit, allowMerge);
         }
 
         if (_reservations.Count == 0)
@@ -966,7 +1017,8 @@ namespace ArchoStorage.Domain
       bool isPerishable,
       int count,
       double unitValue,
-      int stackLimit)
+      int stackLimit,
+      bool allowMerge)
     {
       if (!_buckets.TryGetValue(key, out Bucket? bucket))
       {
@@ -987,7 +1039,7 @@ namespace ArchoStorage.Domain
       }
 
       bool absorbed = false;
-      if (bucket.StackLimit > 1 && bucket.Items.Count > 0)
+      if (allowMerge && bucket.StackLimit > 1 && bucket.Items.Count > 0)
       {
         TItem tail = bucket.Items[^1];
         int tailCount = _adapter.GetStackCount(tail);

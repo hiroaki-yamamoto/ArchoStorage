@@ -3,16 +3,14 @@ using System.Collections.Generic;
 using ArchoStorage.Core;
 using HarmonyLib;
 using RimWorld;
-using RimWorld.Planet;
 using Verse;
-using Verse.AI;
 
 namespace ArchoStorage.Patches
 {
   /// <summary>
-  /// Harmony patches integrating ArchoStorage contents with orbital trade beacons,
-  /// visiting trader caravans, trade deal position checks, caravan formation,
-  /// transporter/shuttle loading, and trade/launch stack extraction.
+  /// Harmony patches ensuring trade transfers and external stack splits/merges on
+  /// <see cref="Building_ArchoStorage"/> cells preserve vanilla stack limits and keep
+  /// <see cref="Building_ArchoStorage.Catalog"/> synchronized in O(1).
   /// </summary>
   [HarmonyPatch]
   public static class TradeAndCaravanPatches
@@ -21,186 +19,8 @@ namespace ArchoStorage.Patches
     private static bool _inGiveSoldThing;
 
     /// <summary>
-    /// Exposes sellable items inside spawned <see cref="Building_ArchoStorage"/> cores
-    /// that overlap any powered orbital trade beacon's tradeable radius.
-    /// Emits every available non-stackable instance rather than a single representative.
-    /// </summary>
-    [HarmonyPatch(typeof(TradeUtility), nameof(TradeUtility.AllLaunchableThingsForTrade))]
-    [HarmonyPostfix]
-    public static void AllLaunchableThingsForTrade_Postfix(
-      Map map,
-      ITrader trader,
-      ref IEnumerable<Thing> __result)
-    {
-      if (map == null || __result == null)
-      {
-        return;
-      }
-
-      MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.GetForMap(map);
-      if (registry == null)
-      {
-        return;
-      }
-
-      List<Building_ArchoStorage> buildings = registry.GetSpawnedBuildings();
-      if (buildings.Count == 0)
-      {
-        return;
-      }
-
-      HashSet<IntVec3> beaconCells = CollectPoweredBeaconCells(map);
-      if (beaconCells.Count == 0)
-      {
-        return;
-      }
-
-      var extras = new List<Thing>();
-      for (int i = 0; i < buildings.Count; i++)
-      {
-        Building_ArchoStorage storage = buildings[i];
-        if (!IsPlayerAccessibleStorage(storage) || !IsStorageInBeaconCells(storage, beaconCells))
-        {
-          continue;
-        }
-
-        storage.CollectItems(
-          rep => TradeUtility.PlayerSellableNow(rep, trader),
-          excludePlayerForbidden: true,
-          respectReservations: true,
-          extras);
-      }
-
-      if (extras.Count > 0)
-      {
-        __result = MapComponent_ArchoStorageRegistry.AppendExtras(__result, extras);
-      }
-    }
-
-    /// <summary>
-    /// Ensures <see cref="TradeUtility.ColonyHasEnoughSilver"/> counts silver stored inside
-    /// beacon-covered <see cref="Building_ArchoStorage"/> cores even if another mod alters
-    /// the primary check.
-    /// </summary>
-    [HarmonyPatch(typeof(TradeUtility), nameof(TradeUtility.ColonyHasEnoughSilver))]
-    [HarmonyPostfix]
-    public static void ColonyHasEnoughSilver_Postfix(Map map, int fee, ref bool __result)
-    {
-      if (__result || map == null)
-      {
-        return;
-      }
-
-      if (fee <= 0)
-      {
-        __result = true;
-        return;
-      }
-
-      long totalSilver = 0;
-      foreach (Thing t in TradeUtility.AllLaunchableThingsForTrade(map, null))
-      {
-        if (t != null && !t.Destroyed && t.def == ThingDefOf.Silver)
-        {
-          totalSilver += t.stackCount;
-          if (totalSilver >= fee)
-          {
-            __result = true;
-            return;
-          }
-        }
-      }
-    }
-
-    /// <summary>
-    /// Exposes sellable items inside reachable spawned <see cref="Building_ArchoStorage"/> cores
-    /// when trading with visiting ground caravans and faction traders.
-    /// </summary>
-    [HarmonyPatch(typeof(Pawn_TraderTracker), nameof(Pawn_TraderTracker.ColonyThingsWillingToBuy))]
-    [HarmonyPostfix]
-    public static void PawnTrader_ColonyThingsWillingToBuy_Postfix(
-      Pawn ___pawn,
-      Pawn playerNegotiator,
-      ref IEnumerable<Thing> __result)
-    {
-      if (___pawn == null || __result == null)
-      {
-        return;
-      }
-
-      Map? map = ___pawn.Map ?? playerNegotiator?.Map;
-      if (map == null)
-      {
-        return;
-      }
-
-      MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.GetForMap(map);
-      if (registry == null)
-      {
-        return;
-      }
-
-      List<Building_ArchoStorage> buildings = registry.GetSpawnedBuildings();
-      if (buildings.Count == 0)
-      {
-        return;
-      }
-
-      var extras = new List<Thing>();
-      for (int i = 0; i < buildings.Count; i++)
-      {
-        Building_ArchoStorage storage = buildings[i];
-        if (!IsPlayerAccessibleStorage(storage) || !CanTraderReachStorage(___pawn, playerNegotiator, storage))
-        {
-          continue;
-        }
-
-        storage.CollectItems(
-          rep => TradeUtility.PlayerSellableNow(rep, ___pawn),
-          excludePlayerForbidden: true,
-          respectReservations: true,
-          extras);
-      }
-
-      if (extras.Count > 0)
-      {
-        __result = MapComponent_ArchoStorageRegistry.AppendExtras(__result, extras);
-      }
-    }
-
-    /// <summary>
-    /// Marks unspawned items stored inside a reachable <see cref="Building_ArchoStorage"/>
-    /// as reachable for ground trader evaluation.
-    /// </summary>
-    [HarmonyPatch(typeof(Pawn_TraderTracker), "ReachableForTrade")]
-    [HarmonyPostfix]
-    public static void PawnTrader_ReachableForTrade_Postfix(
-      Pawn ___pawn,
-      Thing thing,
-      ref bool __result)
-    {
-      if (__result
-        || ___pawn == null
-        || thing == null
-        || thing.Destroyed
-        || thing.ParentHolder is not Building_ArchoStorage storage
-        || !storage.Spawned
-        || storage.Destroyed
-        || storage.Map != ___pawn.Map
-        || !IsPlayerAccessibleStorage(storage))
-      {
-        return;
-      }
-
-      if (CanTraderReachStorage(___pawn, null, storage))
-      {
-        __result = true;
-      }
-    }
-
-    /// <summary>
     /// Safely extracts and stack-normalizes items sold from a <see cref="Building_ArchoStorage"/>
-    /// to a ground caravan/visitor trader, preventing virtual over-limit stacks or missed full-stack removals.
+    /// cell to a ground caravan/visitor trader, keeping stacks within <c>def.stackLimit</c>.
     /// </summary>
     [HarmonyPatch(typeof(Pawn_TraderTracker), nameof(Pawn_TraderTracker.GiveSoldThingToTrader))]
     [HarmonyPrefix]
@@ -218,7 +38,7 @@ namespace ArchoStorage.Patches
 
     /// <summary>
     /// Safely extracts and stack-normalizes items sold from a <see cref="Building_ArchoStorage"/>
-    /// to an orbital trade ship.
+    /// cell to an orbital trade ship, keeping stacks within <c>def.stackLimit</c>.
     /// </summary>
     [HarmonyPatch(typeof(TradeShip), nameof(TradeShip.GiveSoldThingToTrader))]
     [HarmonyPrefix]
@@ -235,164 +55,43 @@ namespace ArchoStorage.Patches
     }
 
     /// <summary>
-    /// Ensures <see cref="TradeDeal.InSellablePosition"/> recognizes unspawned items
-    /// stored inside a valid spawned <see cref="Building_ArchoStorage"/> during both
-    /// orbital and caravan trade sessions.
-    /// </summary>
-    [HarmonyPatch(typeof(TradeDeal), "InSellablePosition")]
-    [HarmonyPostfix]
-    public static void InSellablePosition_Postfix(
-      Thing t,
-      ref string? reason,
-      ref bool __result)
-    {
-      if (__result
-        || t == null
-        || t.Destroyed
-        || t.ParentHolder is not Building_ArchoStorage storage
-        || !storage.Spawned
-        || storage.Destroyed
-        || storage.Map == null
-        || !IsPlayerAccessibleStorage(storage))
-      {
-        return;
-      }
-
-      ITrader? trader = TradeSession.trader;
-      if (trader == null)
-      {
-        return;
-      }
-
-      if (trader is TradeShip)
-      {
-        HashSet<IntVec3> beaconCells = CollectPoweredBeaconCells(storage.Map);
-        if (IsStorageInBeaconCells(storage, beaconCells))
-        {
-          __result = true;
-          reason = null;
-        }
-        return;
-      }
-
-      if (trader is Pawn traderPawn)
-      {
-        if (traderPawn.Map == storage.Map
-          && CanTraderReachStorage(traderPawn, TradeSession.playerNegotiator, storage))
-        {
-          __result = true;
-          reason = null;
-        }
-        return;
-      }
-
-      if (TradeSession.playerNegotiator?.Map == storage.Map)
-      {
-        __result = true;
-        reason = null;
-      }
-    }
-
-    /// <summary>
-    /// Exposes items inside spawned <see cref="Building_ArchoStorage"/> cores to the
-    /// caravan formation dialog.
-    /// </summary>
-    [HarmonyPatch(typeof(CaravanFormingUtility), nameof(CaravanFormingUtility.AllReachableColonyItems))]
-    [HarmonyPostfix]
-    public static void AllReachableColonyItems_Postfix(
-      Map map,
-      bool allowEvenIfReserved,
-      ref List<Thing> __result)
-    {
-      if (map == null || __result == null)
-      {
-        return;
-      }
-
-      MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.GetForMap(map);
-      if (registry == null)
-      {
-        return;
-      }
-
-      List<Building_ArchoStorage> buildings = registry.GetSpawnedBuildings();
-      for (int i = 0; i < buildings.Count; i++)
-      {
-        Building_ArchoStorage storage = buildings[i];
-        if (!IsPlayerAccessibleStorage(storage))
-        {
-          continue;
-        }
-
-        storage.CollectItems(
-          bucketPredicate: null,
-          excludePlayerForbidden: true,
-          respectReservations: !allowEvenIfReserved,
-          __result);
-      }
-    }
-
-    /// <summary>
-    /// Exposes items inside spawned <see cref="Building_ArchoStorage"/> cores to
-    /// transport pod and shuttle loading dialogs.
-    /// </summary>
-    [HarmonyPatch(typeof(TransporterUtility), nameof(TransporterUtility.AllSendableItems))]
-    [HarmonyPostfix]
-    public static void AllSendableItems_Postfix(
-      List<CompTransporter> transporters,
-      Map map,
-      ref IEnumerable<Thing> __result)
-    {
-      if (map == null || __result == null)
-      {
-        return;
-      }
-
-      MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.GetForMap(map);
-      if (registry == null)
-      {
-        return;
-      }
-
-      List<Building_ArchoStorage> buildings = registry.GetSpawnedBuildings();
-      if (buildings.Count == 0)
-      {
-        return;
-      }
-
-      var extras = new List<Thing>();
-      for (int i = 0; i < buildings.Count; i++)
-      {
-        Building_ArchoStorage storage = buildings[i];
-        if (!IsPlayerAccessibleStorage(storage) || !CanTransportersReachStorage(transporters, map, storage))
-        {
-          continue;
-        }
-
-        storage.CollectItems(
-          bucketPredicate: null,
-          excludePlayerForbidden: true,
-          respectReservations: true,
-          extras);
-      }
-
-      if (extras.Count > 0)
-      {
-        __result = MapComponent_ArchoStorageRegistry.AppendExtras(__result, extras);
-      }
-    }
-
-    /// <summary>
-    /// Keeps <see cref="Building_ArchoStorage"/> catalog totals synchronized if
-    /// external code splits an item directly inside the container.
+    /// Keeps <see cref="Building_ArchoStorage"/> catalog totals synchronized when
+    /// external code splits an item resting on a storage cell (e.g., <see cref="TradeUtility.LaunchSilver"/>,
+    /// hauling, crafting, or caravan packing).
     /// </summary>
     [HarmonyPatch(typeof(Thing), nameof(Thing.SplitOff))]
     [HarmonyPostfix]
     public static void Thing_SplitOff_Postfix(Thing __instance, Thing __result)
     {
-      if (__result != null && __instance != __result && __instance.ParentHolder is Building_ArchoStorage storage)
+      if (__result == null || __instance == __result)
       {
-        storage.NotifyInternalThingMutated(__instance);
+        return;
+      }
+
+      if (MapComponent_ArchoStorageRegistry.TryGetOwningStorage(__instance, __instance.Map, out Building_ArchoStorage? storage)
+        && storage != null)
+      {
+        storage.NotifyMapItemStackMutated(__instance);
+      }
+    }
+
+    /// <summary>
+    /// Keeps <see cref="Building_ArchoStorage"/> catalog totals synchronized when
+    /// external code merges into an item resting on a storage cell.
+    /// </summary>
+    [HarmonyPatch(typeof(Thing), nameof(Thing.TryAbsorbStack))]
+    [HarmonyPostfix]
+    public static void Thing_TryAbsorbStack_Postfix(Thing __instance, bool __result)
+    {
+      if (!__result)
+      {
+        return;
+      }
+
+      if (MapComponent_ArchoStorageRegistry.TryGetOwningStorage(__instance, __instance.Map, out Building_ArchoStorage? storage)
+        && storage != null)
+      {
+        storage.NotifyMapItemStackMutated(__instance);
       }
     }
 
@@ -406,7 +105,8 @@ namespace ArchoStorage.Patches
         return true;
       }
 
-      if (toGive.ParentHolder is Building_ArchoStorage storage)
+      if (MapComponent_ArchoStorageRegistry.TryGetOwningStorage(toGive, toGive.Map, out Building_ArchoStorage? storage)
+        && storage != null)
       {
         IReadOnlyList<Thing> chunks = storage.ExtractStacksForTrade(toGive, countToGive);
         _inGiveSoldThing = true;
@@ -430,7 +130,7 @@ namespace ArchoStorage.Patches
       }
 
       // Guard against oversized stacks created if external callers called Thing.SplitOff directly
-      // on a virtually merged stack before passing it to GiveSoldThingToTrader.
+      // on an over-limit stack before passing it to GiveSoldThingToTrader.
       int stackLimit = Math.Max(1, toGive.def.stackLimit);
       if (countToGive > stackLimit && toGive.stackCount > stackLimit)
       {
@@ -455,98 +155,6 @@ namespace ArchoStorage.Patches
       }
 
       return true;
-    }
-
-    private static bool IsPlayerAccessibleStorage(Building_ArchoStorage storage)
-    {
-      return storage.Faction == null || storage.Faction == Faction.OfPlayer;
-    }
-
-    private static HashSet<IntVec3> CollectPoweredBeaconCells(Map map)
-    {
-      var beaconCells = new HashSet<IntVec3>();
-      foreach (Building_OrbitalTradeBeacon beacon in Building_OrbitalTradeBeacon.AllPowered(map))
-      {
-        foreach (IntVec3 cell in beacon.TradeableCells)
-        {
-          beaconCells.Add(cell);
-        }
-      }
-
-      return beaconCells;
-    }
-
-    private static bool IsStorageInBeaconCells(Building_ArchoStorage storage, HashSet<IntVec3> beaconCells)
-    {
-      if (beaconCells.Count == 0)
-      {
-        return false;
-      }
-
-      foreach (IntVec3 cell in storage.OccupiedRect())
-      {
-        if (beaconCells.Contains(cell))
-        {
-          return true;
-        }
-      }
-
-      return false;
-    }
-
-    private static bool CanTraderReachStorage(
-      Pawn traderPawn,
-      Pawn? playerNegotiator,
-      Building_ArchoStorage storage)
-    {
-      Map? map = storage.Map;
-      if (map == null)
-      {
-        return false;
-      }
-
-      if (traderPawn.Map == map
-        && map.reachability.CanReach(
-          traderPawn.Position,
-          storage,
-          PathEndMode.Touch,
-          TraverseParms.For(TraverseMode.PassDoors)))
-      {
-        return true;
-      }
-
-      return playerNegotiator != null
-        && playerNegotiator.Map == map
-        && playerNegotiator.CanReach(storage, PathEndMode.Touch, Danger.Some);
-    }
-
-    private static bool CanTransportersReachStorage(
-      List<CompTransporter>? transporters,
-      Map map,
-      Building_ArchoStorage storage)
-    {
-      if (transporters == null || transporters.Count == 0)
-      {
-        return true;
-      }
-
-      for (int i = 0; i < transporters.Count; i++)
-      {
-        Thing? parent = transporters[i]?.parent;
-        if (parent != null
-          && parent.Spawned
-          && parent.Map == map
-          && map.reachability.CanReach(
-            parent.Position,
-            storage,
-            PathEndMode.Touch,
-            TraverseParms.For(TraverseMode.PassDoors)))
-        {
-          return true;
-        }
-      }
-
-      return false;
     }
   }
 }

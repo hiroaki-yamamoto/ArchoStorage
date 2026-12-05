@@ -288,5 +288,76 @@ namespace ArchoStorage.Tests
       Assert.AreEqual(49L, catalog.TotalItemCount);
       Assert.AreEqual(49 * 250.0, catalog.TotalMarketValue, 0.001);
     }
+
+    [TestMethod]
+    public void RegisterPlacedItem_PreservesFourCellStacksAndSyncsLiveMutations()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var key = new ItemGroupKey("Steel");
+      var s0 = new FakeItem("Steel", 1250, 75, 1.9);
+      var s1 = new FakeItem("Steel", 1250, 75, 1.9);
+      var s2 = new FakeItem("Steel", 1250, 75, 1.9);
+      var s3 = new FakeItem("Steel", 1250, 75, 1.9);
+
+      Assert.IsTrue(catalog.RegisterPlacedItem(s0, key, isPerishable: false));
+      Assert.IsTrue(catalog.RegisterPlacedItem(s1, key, isPerishable: false));
+      Assert.IsTrue(catalog.RegisterPlacedItem(s2, key, isPerishable: false));
+      Assert.IsTrue(catalog.RegisterPlacedItem(s3, key, isPerishable: false));
+      // Duplicate registration of the same live instance is ignored.
+      Assert.IsFalse(catalog.RegisterPlacedItem(s0, key, isPerishable: false));
+
+      Assert.HasCount(4, catalog.GetBucketItems(key));
+      Assert.AreEqual(5000L, catalog.TotalItemCount);
+      Assert.AreEqual(5000 * 1.9, catalog.TotalMarketValue, 0.01);
+
+      Assert.IsTrue(catalog.TryReserve(401, "Pawn_1", key, 4500));
+
+      // Simulate vanilla SplitOff taking 1000 from s0 on cell 0.
+      s0.StackCount = 250;
+      Assert.IsTrue(catalog.SyncBucketFromLiveItems(key));
+      Assert.AreEqual(4000L, catalog.TotalItemCount);
+      Assert.AreEqual(4000 * 1.9, catalog.TotalMarketValue, 0.01);
+      Assert.AreEqual(4000L, catalog.GetReservedQuantity(401, key));
+    }
+
+    [TestMethod]
+    public void Extract_FromFourCellStacks_ClampsToStackLimitAndPreservesRemainingCells()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var key = new ItemGroupKey("Steel");
+      var s0 = new FakeItem("Steel", 100, 75, 1.9);
+      var s1 = new FakeItem("Steel", 100, 75, 1.9);
+      var s2 = new FakeItem("Steel", 40, 75, 1.9);
+      var s3 = new FakeItem("Steel", 35, 75, 1.9);
+
+      Assert.IsTrue(catalog.RegisterPlacedItem(s0, key, isPerishable: false));
+      Assert.IsTrue(catalog.RegisterPlacedItem(s1, key, isPerishable: false));
+      Assert.IsTrue(catalog.RegisterPlacedItem(s2, key, isPerishable: false));
+      Assert.IsTrue(catalog.RegisterPlacedItem(s3, key, isPerishable: false));
+
+      // Extract 75 units: consumes s3 (35) and s2 (40) cleanly.
+      IReadOnlyList<FakeItem> first = catalog.Extract(key, 75);
+      Assert.HasCount(2, first);
+      Assert.AreEqual(75, first[0].StackCount + first[1].StackCount);
+      Assert.AreEqual(200L, catalog.TotalItemCount);
+      Assert.HasCount(2, catalog.GetBucketItems(key));
+
+      // Extract another 75 units: splits 75 off s1 (leaving 25 on s1).
+      IReadOnlyList<FakeItem> second = catalog.Extract(key, 75);
+      Assert.HasCount(1, second);
+      Assert.AreEqual(75, second[0].StackCount);
+      Assert.AreEqual(25, s1.StackCount);
+      Assert.AreEqual(125L, catalog.TotalItemCount);
+    }
+
+    [TestMethod]
+    public void ComputeEvenCellCounts_SplitsAcrossUpToFourSlots()
+    {
+      CollectionAssert.AreEqual(new[] { 1250, 1250, 1250, 1250 }, StorageCatalog<FakeItem>.ComputeEvenCellCounts(5000));
+      CollectionAssert.AreEqual(new[] { 3, 3, 2, 2 }, StorageCatalog<FakeItem>.ComputeEvenCellCounts(10));
+      CollectionAssert.AreEqual(new[] { 1, 1, 1 }, StorageCatalog<FakeItem>.ComputeEvenCellCounts(3));
+      CollectionAssert.AreEqual(new[] { 1 }, StorageCatalog<FakeItem>.ComputeEvenCellCounts(1));
+      CollectionAssert.AreEqual(Array.Empty<int>(), StorageCatalog<FakeItem>.ComputeEvenCellCounts(0));
+    }
   }
 }

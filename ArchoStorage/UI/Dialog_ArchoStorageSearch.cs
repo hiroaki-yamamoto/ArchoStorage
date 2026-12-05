@@ -390,11 +390,12 @@ namespace ArchoStorage.UI
         long qty = QuantityResolver.ResolveRetrieveQuantity(_quantityInput, stackLimit, available);
         if (qty > 0)
         {
+          string itemLabel = entry.DisplayLabel;
           long retrieved = entry.Owner.RetrieveAndSpawn(entry.Snapshot.Key, qty);
           if (retrieved > 0)
           {
             Messages.Message(
-              "ArchoStorage_RetrievedMessage".Translate(rep.LabelNoCount, retrieved.ToString("N0")),
+              "ArchoStorage_RetrievedMessage".Translate(itemLabel, retrieved.ToString("N0")),
               entry.Owner,
               MessageTypeDefOf.TaskCompletion,
               historical: false);
