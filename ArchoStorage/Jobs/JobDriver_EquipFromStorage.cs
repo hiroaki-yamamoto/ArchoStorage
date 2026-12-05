@@ -28,7 +28,7 @@ namespace ArchoStorage
         return false;
       }
 
-      ItemGroupKey key = ItemGroupKeyFactory.Create(TargetThingB);
+      ItemGroupKey key = storage.GetOrCreateItemKey(TargetThingB);
       string pawnId = pawn.ThingID ?? pawn.GetUniqueLoadID();
       return storage.Catalog.TryReserve(job.loadID, pawnId, key, 1);
     }

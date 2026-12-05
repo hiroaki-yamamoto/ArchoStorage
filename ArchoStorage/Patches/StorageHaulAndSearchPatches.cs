@@ -128,7 +128,7 @@ namespace ArchoStorage.Patches
         }
 
         long needed = stackCount > 0 ? stackCount : 1;
-        ItemGroupKey key = ItemGroupKeyFactory.Create(target.Thing);
+        ItemGroupKey key = storage.GetOrCreateItemKey(target.Thing);
         long available = storage.Catalog.GetAvailableCount(key);
         if (available < needed && claimant.jobs?.curDriver != null && claimant.CurJob != null)
         {
@@ -173,7 +173,7 @@ namespace ArchoStorage.Patches
           return false;
         }
 
-        long available = storage.Catalog.GetAvailableCount(ItemGroupKeyFactory.Create(target.Thing));
+        long available = storage.Catalog.GetAvailableCount(storage.GetOrCreateItemKey(target.Thing));
         __result = available > int.MaxValue ? int.MaxValue : (int)available;
         return false;
       }
@@ -206,7 +206,7 @@ namespace ArchoStorage.Patches
         }
 
         long qty = ResolveReserveQuantity(job, target.Thing, stackCount);
-        ItemGroupKey key = ItemGroupKeyFactory.Create(target.Thing);
+        ItemGroupKey key = storage.GetOrCreateItemKey(target.Thing);
         string pawnId = claimant.ThingID ?? claimant.GetUniqueLoadID();
         __result = storage.Catalog.TryReserve(job.loadID, pawnId, key, qty);
         return false;
@@ -298,7 +298,7 @@ namespace ArchoStorage.Patches
           return false;
         }
 
-        ItemGroupKey key = ItemGroupKeyFactory.Create(target.Thing);
+        ItemGroupKey key = storage.GetOrCreateItemKey(target.Thing);
         string pawnId = claimant.ThingID ?? claimant.GetUniqueLoadID();
         __result = storage.Catalog.HasReservation(pawnId, key, job?.loadID);
         return false;

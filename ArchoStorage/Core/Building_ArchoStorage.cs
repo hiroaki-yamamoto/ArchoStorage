@@ -260,10 +260,9 @@ namespace ArchoStorage.Core
         return;
       }
 
-      ItemGroupKey key = ItemGroupKeyFactory.Create(newItem);
-      if (!_catalog.RemoveExactItem(newItem, key))
+      if (!_catalog.RemoveExactItem(newItem))
       {
-        // Key may have mutated (e.g., rot stage or HP) while on cell; sync from live map cells.
+        // Item was untracked or cell state drifted; sync from live map cells.
         ReconcileStateFromMapCells(Map);
       }
 
@@ -337,7 +336,7 @@ namespace ArchoStorage.Core
         return Array.Empty<Thing>();
       }
 
-      ItemGroupKey key = ItemGroupKeyFactory.Create(sourceThing);
+      ItemGroupKey key = GetOrCreateItemKey(sourceThing);
       IReadOnlyList<Thing> extracted;
       using (EnterReconcile(mapCells: true, internalContainer: true))
       {
@@ -360,7 +359,7 @@ namespace ArchoStorage.Core
         return null;
       }
 
-      ItemGroupKey key = ItemGroupKeyFactory.Create(sourceThing);
+      ItemGroupKey key = GetOrCreateItemKey(sourceThing);
       IReadOnlyList<Thing> list = ExtractItems(key, count, releaseJobId: jobId, allowReserved: false);
       if (list.Count == 0)
       {
@@ -452,6 +451,17 @@ namespace ArchoStorage.Core
       return null;
     }
 
+    /// <summary>
+    /// Resolves the cached <see cref="ItemGroupKey"/> for a stored <paramref name="item"/> in O(1),
+    /// falling back to <see cref="ItemGroupKeyFactory.Create"/> if not currently indexed.
+    /// </summary>
+    internal ItemGroupKey GetOrCreateItemKey(Thing item)
+    {
+      return _catalog.TryGetItemKey(item, out ItemGroupKey key)
+        ? key
+        : ItemGroupKeyFactory.Create(item);
+    }
+
     /// <inheritdoc />
     public void Notify_ItemAdded(Thing item) => NotifyInternalThingMutated(item);
 
@@ -470,7 +480,7 @@ namespace ArchoStorage.Core
         return;
       }
 
-      ItemGroupKey key = ItemGroupKeyFactory.Create(item);
+      ItemGroupKey key = GetOrCreateItemKey(item);
       if (!_catalog.SyncBucketFromLiveItems(key))
       {
         ReconcileStateFromMapCells(Map);

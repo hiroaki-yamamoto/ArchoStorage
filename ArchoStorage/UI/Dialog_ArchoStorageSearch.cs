@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using ArchoStorage.Core;
 using ArchoStorage.Domain;
 using ArchoStorage.Integration;
@@ -15,6 +16,27 @@ namespace ArchoStorage.UI
   /// </summary>
   public sealed class Dialog_ArchoStorageSearch : Window
   {
+    private readonly struct EntryCacheKey : IEquatable<EntryCacheKey>
+    {
+      public EntryCacheKey(Building_ArchoStorage owner, ItemGroupKey key)
+      {
+        Owner = owner;
+        Key = key;
+      }
+
+      public Building_ArchoStorage Owner { get; }
+      public ItemGroupKey Key { get; }
+
+      public bool Equals(EntryCacheKey other) =>
+        ReferenceEquals(Owner, other.Owner) && Key.Equals(other.Key);
+
+      public override bool Equals(object? obj) =>
+        obj is EntryCacheKey other && Equals(other);
+
+      public override int GetHashCode() =>
+        HashCode.Combine(RuntimeHelpers.GetHashCode(Owner), Key);
+    }
+
     private sealed class StoredEntry
     {
       public StoredEntry(Building_ArchoStorage owner, StorageBucketSnapshot<Thing> snapshot)
@@ -35,7 +57,7 @@ namespace ArchoStorage.UI
       }
 
       public Building_ArchoStorage Owner { get; }
-      public StorageBucketSnapshot<Thing> Snapshot { get; }
+      public StorageBucketSnapshot<Thing> Snapshot { get; set; }
       public string DisplayLabel { get; }
       public string SearchCorpus { get; }
       public IReadOnlyList<ThingCategoryDef> Categories { get; }
@@ -57,25 +79,30 @@ namespace ArchoStorage.UI
     private const float RowHeight = 32f;
     private const float HeaderHeight = 42f;
     private const float FooterHeight = 14f;
-    private const int RefreshIntervalTicks = 30;
 
     private readonly List<Building_ArchoStorage> _buildings;
+    private readonly SearchRefreshCoordinator _refreshCoordinator;
+    private readonly CatalogSourceState[] _sourceStatesBuffer;
     private readonly ISidearmBridge _sidearmBridge;
     private readonly List<StoredEntry> _allEntries = new();
     private readonly List<StoredEntry> _filteredEntries = new();
     private readonly List<ThingCategoryDef> _availableCategories = new();
+    private Dictionary<EntryCacheKey, StoredEntry> _entryCache = new();
 
     private string _searchKeyword = string.Empty;
     private ThingCategoryDef? _selectedCategory;
     private StoredEntry? _selectedEntry;
     private StoredEntry? _cachedAttrEntry;
+    private Thing? _cachedAttrRep;
+    private long _cachedAttrTotalCount = -1L;
+    private double _cachedAttrUnitMarketValue = double.NaN;
+    private float _cachedAttrRotPct = -1f;
     private List<KeyValuePair<string, string>>? _cachedAttrRows;
     private string _quantityInput = string.Empty;
 
     private Vector2 _listScrollPos;
     private Vector2 _descScrollPos;
     private Vector2 _attrScrollPos;
-    private int _lastRefreshTick = -1;
 
     /// <summary>
     /// Initializes a new <see cref="Dialog_ArchoStorageSearch"/> inspecting <paramref name="buildings"/>.
@@ -85,6 +112,8 @@ namespace ArchoStorage.UI
       ISidearmBridge? sidearmBridge = null)
     {
       _buildings = buildings ?? throw new ArgumentNullException(nameof(buildings));
+      _refreshCoordinator = new SearchRefreshCoordinator(_buildings.Count);
+      _sourceStatesBuffer = new CatalogSourceState[_buildings.Count];
       _sidearmBridge = sidearmBridge ?? ReflectionSidearmBridge.Instance;
       doCloseX = true;
       doCloseButton = false;
@@ -96,7 +125,6 @@ namespace ArchoStorage.UI
       optionalTitle = "ArchoStorage_SearchWindow_Title".Translate();
 
       RebuildEntries();
-      _lastRefreshTick = Find.TickManager?.TicksGame ?? 0;
     }
 
     /// <inheritdoc />
@@ -105,14 +133,7 @@ namespace ArchoStorage.UI
     /// <inheritdoc />
     public override void DoWindowContents(Rect inRect)
     {
-      int currentTick = Find.TickManager?.TicksGame ?? 0;
-      if (_lastRefreshTick < 0
-        || currentTick - _lastRefreshTick >= RefreshIntervalTicks
-        || currentTick < _lastRefreshTick)
-      {
-        RebuildEntries();
-        _lastRefreshTick = currentTick;
-      }
+      RefreshIfNeeded();
 
       // Top search & category filter bar
       Rect searchBarRect = new(inRect.x, inRect.y, inRect.width, HeaderHeight);
@@ -609,24 +630,136 @@ namespace ArchoStorage.UI
 
     private List<KeyValuePair<string, string>> GetCachedAttributeRows(StoredEntry entry)
     {
-      if (ReferenceEquals(_cachedAttrEntry, entry) && _cachedAttrRows != null)
+      StorageBucketSnapshot<Thing> snap = entry.Snapshot;
+      Thing rep = snap.Representative;
+      float rotPct = snap.IsPerishable ? ReadRotProgressPct(rep) : -1f;
+
+      if (ReferenceEquals(_cachedAttrEntry, entry)
+        && _cachedAttrRows != null
+        && ReferenceEquals(_cachedAttrRep, rep)
+        && _cachedAttrTotalCount == snap.TotalCount
+        && _cachedAttrUnitMarketValue == snap.UnitMarketValue
+        && (!snap.IsPerishable || Mathf.Abs(rotPct - _cachedAttrRotPct) < 0.005f))
       {
         return _cachedAttrRows;
       }
 
       _cachedAttrEntry = entry;
-      _cachedAttrRows = BuildAttributeRows(entry.Snapshot, entry.Snapshot.Representative);
+      _cachedAttrRep = rep;
+      _cachedAttrTotalCount = snap.TotalCount;
+      _cachedAttrUnitMarketValue = snap.UnitMarketValue;
+      _cachedAttrRotPct = rotPct;
+      _cachedAttrRows = BuildAttributeRows(snap, rep);
       return _cachedAttrRows;
     }
 
-    private void RebuildEntries()
+    private static float ReadRotProgressPct(Thing rep)
     {
+      Thing inner = rep.GetInnerIfMinified();
+      CompRottable? rot = inner.TryGetComp<CompRottable>() ?? rep.TryGetComp<CompRottable>();
+      return rot?.RotProgressPct ?? -1f;
+    }
+
+    private void RefreshIfNeeded()
+    {
+      int currentTick = Find.TickManager?.TicksGame ?? 0;
+      float currentRealtime = Time.realtimeSinceStartup;
+      if (!_refreshCoordinator.IsCheckDue(currentTick, currentRealtime))
+      {
+        return;
+      }
+
+      PopulateCurrentSourceStates(_sourceStatesBuffer);
+      SearchRefreshKind refreshKind = _refreshCoordinator.EvaluateChanges(
+        currentTick,
+        currentRealtime,
+        _sourceStatesBuffer);
+
+      if (refreshKind == SearchRefreshKind.CountsOnly)
+      {
+        if (!TryUpdateCountsOnly(currentTick, currentRealtime))
+        {
+          RebuildEntries(currentTick, currentRealtime);
+        }
+      }
+      else if (refreshKind == SearchRefreshKind.FullRebuild)
+      {
+        RebuildEntries(currentTick, currentRealtime);
+      }
+    }
+
+    private void PopulateCurrentSourceStates(CatalogSourceState[] buffer)
+    {
+      for (int i = 0; i < _buildings.Count; i++)
+      {
+        Building_ArchoStorage b = _buildings[i];
+        if (b == null || b.Destroyed || !b.Spawned)
+        {
+          buffer[i] = CatalogSourceState.Invalid;
+        }
+        else
+        {
+          StorageCatalog<Thing> catalog = b.Catalog;
+          buffer[i] = new CatalogSourceState(true, catalog.Version, catalog.StructureVersion);
+        }
+      }
+    }
+
+    private bool TryUpdateCountsOnly(int currentTick, float currentRealtime)
+    {
+      for (int i = 0; i < _buildings.Count; i++)
+      {
+        Building_ArchoStorage b = _buildings[i];
+        if (b == null || b.Destroyed || !b.Spawned)
+        {
+          if (_sourceStatesBuffer[i].IsValid)
+          {
+            return false;
+          }
+
+          _sourceStatesBuffer[i] = CatalogSourceState.Invalid;
+          continue;
+        }
+
+        long expectedStructVer = _sourceStatesBuffer[i].StructureVersion;
+        IReadOnlyList<StorageBucketSnapshot<Thing>> snapshots = b.Catalog.GetSnapshots(
+          out long actualVer,
+          out long actualStructVer);
+
+        if (actualStructVer != expectedStructVer)
+        {
+          return false;
+        }
+
+        _sourceStatesBuffer[i] = new CatalogSourceState(true, actualVer, actualStructVer);
+
+        for (int j = 0; j < snapshots.Count; j++)
+        {
+          StorageBucketSnapshot<Thing> snapshot = snapshots[j];
+          if (!_entryCache.TryGetValue(new EntryCacheKey(b, snapshot.Key), out StoredEntry? entry)
+            || !ReferenceEquals(entry.Snapshot.Representative, snapshot.Representative))
+          {
+            return false;
+          }
+
+          entry.Snapshot = snapshot;
+        }
+      }
+
+      _refreshCoordinator.RecordAppliedStates(currentTick, currentRealtime, _sourceStatesBuffer);
+      return true;
+    }
+
+    private void RebuildEntries(int? currentTick = null, float? currentRealtime = null)
+    {
+      int tick = currentTick ?? (Find.TickManager?.TicksGame ?? 0);
+      float realtime = currentRealtime ?? Time.realtimeSinceStartup;
+
       ItemGroupKey? prevKey = _selectedEntry?.Snapshot.Key;
       Building_ArchoStorage? prevOwner = _selectedEntry?.Owner;
 
+      var nextCache = new Dictionary<EntryCacheKey, StoredEntry>(_entryCache.Count);
       _allEntries.Clear();
-      _cachedAttrEntry = null;
-      _cachedAttrRows = null;
       var catSet = new HashSet<ThingCategoryDef>();
 
       for (int i = 0; i < _buildings.Count; i++)
@@ -634,13 +767,30 @@ namespace ArchoStorage.UI
         Building_ArchoStorage b = _buildings[i];
         if (b == null || b.Destroyed || !b.Spawned)
         {
+          _sourceStatesBuffer[i] = CatalogSourceState.Invalid;
           continue;
         }
 
-        IReadOnlyList<StorageBucketSnapshot<Thing>> snapshots = b.Catalog.GetSnapshots();
+        IReadOnlyList<StorageBucketSnapshot<Thing>> snapshots = b.Catalog.GetSnapshots(
+          out long actualVer,
+          out long actualStructVer);
+        _sourceStatesBuffer[i] = new CatalogSourceState(true, actualVer, actualStructVer);
+
         for (int j = 0; j < snapshots.Count; j++)
         {
-          var entry = new StoredEntry(b, snapshots[j]);
+          StorageBucketSnapshot<Thing> snapshot = snapshots[j];
+          var cacheKey = new EntryCacheKey(b, snapshot.Key);
+          if (_entryCache.TryGetValue(cacheKey, out StoredEntry? entry)
+            && ReferenceEquals(entry.Snapshot.Representative, snapshot.Representative))
+          {
+            entry.Snapshot = snapshot;
+          }
+          else
+          {
+            entry = new StoredEntry(b, snapshot);
+          }
+
+          nextCache[cacheKey] = entry;
           _allEntries.Add(entry);
           for (int c = 0; c < entry.Categories.Count; c++)
           {
@@ -648,6 +798,8 @@ namespace ArchoStorage.UI
           }
         }
       }
+
+      _entryCache = nextCache;
 
       _allEntries.Sort(static (a, b) => string.Compare(a.DisplayLabel, b.DisplayLabel, StringComparison.OrdinalIgnoreCase));
 
@@ -665,6 +817,14 @@ namespace ArchoStorage.UI
       }
 
       ApplyFilter(prevOwner, prevKey);
+      if (_selectedEntry == null)
+      {
+        _cachedAttrEntry = null;
+        _cachedAttrRep = null;
+        _cachedAttrRows = null;
+      }
+
+      _refreshCoordinator.RecordAppliedStates(tick, realtime, _sourceStatesBuffer);
     }
 
     private void ApplyFilter(Building_ArchoStorage? preferredOwner = null, ItemGroupKey? preferredKey = null)

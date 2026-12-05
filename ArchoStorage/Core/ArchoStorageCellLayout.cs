@@ -105,7 +105,7 @@ namespace ArchoStorage.Core
 
         if (item.def.stackLimit <= 1)
         {
-          HideItemVisualsOnMap(item, map);
+          HideItemVisualsOnMap(item, map, dirtyMapMesh: false);
           entries.Add((item, key, isPerishable));
           continue;
         }
@@ -120,7 +120,7 @@ namespace ArchoStorage.Core
         if (cellIdx >= 0 && slots[cellIdx] == null)
         {
           slots[cellIdx] = item;
-          HideItemVisualsOnMap(item, map);
+          HideItemVisualsOnMap(item, map, dirtyMapMesh: false);
           entries.Add((item, key, isPerishable));
           continue;
         }
@@ -131,7 +131,7 @@ namespace ArchoStorage.Core
         {
           MoveThingToCell(item, cells[emptyIdx], map);
           slots[emptyIdx] = item;
-          HideItemVisualsOnMap(item, map);
+          HideItemVisualsOnMap(item, map, dirtyMapMesh: false);
           entries.Add((item, key, isPerishable));
         }
         else
@@ -142,7 +142,7 @@ namespace ArchoStorage.Core
             continue;
           }
 
-          HideItemVisualsOnMap(item, map);
+          HideItemVisualsOnMap(item, map, dirtyMapMesh: false);
           entries.Add((item, key, isPerishable));
         }
       }
@@ -171,7 +171,16 @@ namespace ArchoStorage.Core
             {
               slots[FindCellIndex(cells, split.Position)] = split;
               entries.Add((split, kvp.Key, isPerishable));
-            });
+            },
+            dirtyMapMesh: false);
+        }
+      }
+
+      if (allCellItems.Count > 0 && map.mapDrawer != null)
+      {
+        for (int i = 0; i < cells.Count; i++)
+        {
+          map.mapDrawer.MapMeshDirty(cells[i], MapMeshFlagDefOf.Things);
         }
       }
 
@@ -370,14 +379,15 @@ namespace ArchoStorage.Core
       List<IntVec3> cells,
       List<int> targetSlotIndices,
       Map map,
-      Action<Thing> onSplitCreated)
+      Action<Thing> onSplitCreated,
+      bool dirtyMapMesh = true)
     {
       int[] parts = StorageCatalog<Thing>.ComputeEvenCellCounts(primaryStack.stackCount, targetSlotIndices.Count);
       for (int i = 1; i < parts.Length; i++)
       {
         Thing chunk = primaryStack.SplitOff(parts[i]);
         GenSpawn.Spawn(chunk, cells[targetSlotIndices[i]], map, Rot4.North, WipeMode.Vanish);
-        HideItemVisualsOnMap(chunk, map);
+        HideItemVisualsOnMap(chunk, map, dirtyMapMesh);
         onSplitCreated(chunk);
       }
     }
@@ -401,12 +411,15 @@ namespace ArchoStorage.Core
       return indices;
     }
 
-    private static void HideItemVisualsOnMap(Thing item, Map map)
+    private static void HideItemVisualsOnMap(Thing item, Map map, bool dirtyMapMesh = true)
     {
       map.dynamicDrawManager?.DeRegisterDrawable(item);
       map.overlayDrawer?.DisposeHandle(item);
       map.tooltipGiverList?.Notify_ThingDespawned(item);
-      item.DirtyMapMesh(map);
+      if (dirtyMapMesh)
+      {
+        item.DirtyMapMesh(map);
+      }
     }
 
     private static void MoveThingToCell(Thing item, IntVec3 targetCell, Map map)

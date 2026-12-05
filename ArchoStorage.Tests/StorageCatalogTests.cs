@@ -451,5 +451,167 @@ namespace ArchoStorage.Tests
       Assert.AreEqual(10_000L - extractedTotal, catalog.TotalItemCount);
       Assert.AreEqual(catalog.TotalItemCount, catalog.GetAvailableCount(key));
     }
+
+    [TestMethod]
+    public void ReverseKeyIndex_TracksInsertedExtractedAndSyncedItemsInO1()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var stackKey = new ItemGroupKey("Steel");
+      var weaponKey = new ItemGroupKey("Gun_AssaultRifle", quality: 3, hitPoints: 100);
+
+      var primaryStack = new FakeItem("Steel", 50, 75, 1.9);
+      var absorbedStack = new FakeItem("Steel", 25, 75, 1.9);
+      Assert.IsFalse(catalog.Add(primaryStack, stackKey, isPerishable: false));
+      Assert.IsTrue(catalog.Add(absorbedStack, stackKey, isPerishable: false));
+
+      Assert.IsTrue(catalog.TryGetItemKey(primaryStack, out ItemGroupKey foundStackKey));
+      Assert.AreEqual(stackKey, foundStackKey);
+      Assert.IsFalse(catalog.TryGetItemKey(absorbedStack, out _));
+
+      var rifle1 = new FakeItem("Gun_AssaultRifle", 1, 1, 250.0);
+      var rifle2 = new FakeItem("Gun_AssaultRifle", 1, 1, 250.0);
+      Assert.IsTrue(catalog.RegisterPlacedItem(rifle1, weaponKey, isPerishable: false));
+      Assert.IsTrue(catalog.RegisterPlacedItem(rifle2, weaponKey, isPerishable: false));
+
+      Assert.IsTrue(catalog.TryGetItemKey(rifle1, out ItemGroupKey foundWeaponKey));
+      Assert.AreEqual(weaponKey, foundWeaponKey);
+
+      // RemoveExactItem overload without key removes in O(1) and cleans up reverse index.
+      Assert.IsTrue(catalog.RemoveExactItem(rifle1));
+      Assert.IsFalse(catalog.RemoveExactItem(rifle1));
+      Assert.IsFalse(catalog.TryGetItemKey(rifle1, out _));
+      Assert.IsTrue(catalog.TryGetItemKey(rifle2, out _));
+
+      // Partial extraction keeps primaryStack indexed while split piece is not indexed.
+      IReadOnlyList<FakeItem> splitOut = catalog.Extract(stackKey, 10);
+      Assert.HasCount(1, splitOut);
+      Assert.IsTrue(catalog.TryGetItemKey(primaryStack, out _));
+      Assert.IsFalse(catalog.TryGetItemKey(splitOut[0], out _));
+
+      // SyncBucketFromLiveItems clears reverse index for depleted items.
+      primaryStack.StackCount = 0;
+      Assert.IsTrue(catalog.SyncBucketFromLiveItems(stackKey));
+      Assert.IsFalse(catalog.TryGetItemKey(primaryStack, out _));
+
+      catalog.Clear();
+      Assert.IsFalse(catalog.TryGetItemKey(rifle2, out _));
+    }
+
+    [TestMethod]
+    public void Version_IncrementsOnlyOnMutationsAndReservations()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var key = new ItemGroupKey("Apparel_Robe", "Cloth", quality: 2, hitPoints: 100);
+      long v = catalog.Version;
+      Assert.AreEqual(0L, v);
+
+      // Read-only queries and no-op clears do not advance Version.
+      _ = catalog.GetSnapshots();
+      _ = catalog.GetAvailableCount(key);
+      catalog.Clear();
+      Assert.AreEqual(v, catalog.Version);
+
+      var robe = new FakeItem("Apparel_Robe", 1, 1, 40.0);
+      catalog.RegisterPlacedItem(robe, key, isPerishable: false);
+      Assert.IsGreaterThan(v, catalog.Version);
+      v = catalog.Version;
+
+      // Reserving changes Version; idempotent re-reserve does not.
+      Assert.IsTrue(catalog.TryReserve(10, "Pawn_1", key, 1));
+      Assert.IsGreaterThan(v, catalog.Version);
+      v = catalog.Version;
+
+      Assert.IsTrue(catalog.TryReserve(10, "Pawn_1", key, 1));
+      Assert.AreEqual(v, catalog.Version);
+
+      // Releasing unknown job is a no-op; releasing active job advances Version.
+      Assert.AreEqual(0L, catalog.ReleaseReservation(999));
+      Assert.AreEqual(v, catalog.Version);
+
+      Assert.AreEqual(1L, catalog.ReleaseReservation(10));
+      Assert.IsGreaterThan(v, catalog.Version);
+      v = catalog.Version;
+
+      // Sync with unchanged live count does not advance Version.
+      Assert.IsTrue(catalog.SyncBucketFromLiveItems(key));
+      Assert.AreEqual(v, catalog.Version);
+
+      // Removal advances Version.
+      Assert.IsTrue(catalog.RemoveExactItem(robe));
+      Assert.IsGreaterThan(v, catalog.Version);
+    }
+
+    [TestMethod]
+    public void StructureVersion_SeparatesCountChangesFromBucketAndRepresentativeChanges()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var steelKey = new ItemGroupKey("Steel");
+      var robeKey = new ItemGroupKey("Apparel_Robe", "Cloth", quality: 2, hitPoints: 100);
+
+      long sv = catalog.StructureVersion;
+      Assert.AreEqual(0L, sv);
+
+      // Adding a new bucket advances both Version and StructureVersion.
+      var steel1 = new FakeItem("Steel", 50, 75, 1.9);
+      catalog.Add(steel1, steelKey, isPerishable: false);
+      Assert.IsGreaterThan(sv, catalog.StructureVersion);
+      sv = catalog.StructureVersion;
+      long v = catalog.Version;
+
+      // Merging into existing bucket advances Version only, not StructureVersion.
+      catalog.Add(new FakeItem("Steel", 25, 75, 1.9), steelKey, isPerishable: false);
+      Assert.IsGreaterThan(v, catalog.Version);
+      Assert.AreEqual(sv, catalog.StructureVersion);
+      v = catalog.Version;
+
+      // Reserving / releasing advances Version only, not StructureVersion.
+      Assert.IsTrue(catalog.TryReserve(101, "Pawn_1", steelKey, 20));
+      Assert.IsGreaterThan(v, catalog.Version);
+      Assert.AreEqual(sv, catalog.StructureVersion);
+      v = catalog.Version;
+
+      Assert.AreEqual(20L, catalog.ReleaseReservation(101));
+      Assert.IsGreaterThan(v, catalog.Version);
+      Assert.AreEqual(sv, catalog.StructureVersion);
+      v = catalog.Version;
+
+      // Partial extraction keeps bucket and representative intact -> StructureVersion unchanged.
+      IReadOnlyList<FakeItem> pulled = catalog.Extract(steelKey, 10);
+      Assert.HasCount(1, pulled);
+      Assert.IsGreaterThan(v, catalog.Version);
+      Assert.AreEqual(sv, catalog.StructureVersion);
+
+      // Non-stackable group: adding 2nd item keeps Items[0] representative -> StructureVersion changes on 1st only.
+      var robe1 = new FakeItem("Apparel_Robe", 1, 1, 40.0);
+      var robe2 = new FakeItem("Apparel_Robe", 1, 1, 40.0);
+      catalog.RegisterPlacedItem(robe1, robeKey, isPerishable: false);
+      Assert.IsGreaterThan(sv, catalog.StructureVersion);
+      sv = catalog.StructureVersion;
+
+      catalog.RegisterPlacedItem(robe2, robeKey, isPerishable: false);
+      Assert.AreEqual(sv, catalog.StructureVersion);
+
+      // Removing the representative (Items[0]) promotes robe2 -> StructureVersion advances.
+      Assert.IsTrue(catalog.RemoveExactItem(robe1));
+      Assert.IsGreaterThan(sv, catalog.StructureVersion);
+      sv = catalog.StructureVersion;
+
+      // GetSnapshots(out version, out structureVersion) returns consistent versions.
+      IReadOnlyList<StorageBucketSnapshot<FakeItem>> snaps = catalog.GetSnapshots(
+        out long snapVersion,
+        out long snapStructureVersion);
+      Assert.HasCount(2, snaps);
+      Assert.AreEqual(catalog.Version, snapVersion);
+      Assert.AreEqual(sv, snapStructureVersion);
+
+      // Removing last item in robeKey removes bucket -> StructureVersion advances.
+      Assert.IsTrue(catalog.RemoveExactItem(robe2));
+      Assert.IsGreaterThan(sv, catalog.StructureVersion);
+      sv = catalog.StructureVersion;
+
+      // Clear advances StructureVersion when non-empty.
+      catalog.Clear();
+      Assert.IsGreaterThan(sv, catalog.StructureVersion);
+    }
   }
 }
