@@ -20,7 +20,7 @@ jobs:
           dotnet-channel: LTS
 
       - name: Restore dependencies
-        run: dotnet restore VacuumChamber.slnx
+        run: dotnet restore ArchoStorage.slnx
 
       - name: Run unit tests
-        run: dotnet test VacuumChamber.Tests/VacuumChamber.Tests.csproj --no-restore -c Debug
+        run: dotnet test --project ArchoStorage.Tests/ArchoStorage.Tests.csproj --no-restore -c Debug

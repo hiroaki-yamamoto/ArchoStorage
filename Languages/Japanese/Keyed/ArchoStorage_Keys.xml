@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LanguageData>
+
+  <!-- Gizmos -->
+  <ArchoStorage_CheckContents_Label>中身を確認</ArchoStorage_CheckContents_Label>
+  <ArchoStorage_CheckContents_Desc>検索ウィンドウを開き、収納されているアイテムの確認・取り出し・装備を行います。</ArchoStorage_CheckContents_Desc>
+
+  <ArchoStorage_WealthCount_Label>資産価値計上</ArchoStorage_WealthCount_Label>
+  <ArchoStorage_WealthCount_Desc>収納されているアイテムの市場価値をコロニー資産に含めるかどうかを切り替えます。</ArchoStorage_WealthCount_Desc>
+
+  <ArchoStorage_Refrigeration_Label>冷却機能</ArchoStorage_Refrigeration_Label>
+  <ArchoStorage_Refrigeration_Desc>アイテム1個あたり1Wの電力を消費して腐敗と融解を停止します。電力不足時は自動的に停止します。</ArchoStorage_Refrigeration_Desc>
+
+  <ArchoStorage_ForbidOnRetrieve_Label>取り出し時禁止</ArchoStorage_ForbidOnRetrieve_Label>
+  <ArchoStorage_ForbidOnRetrieve_Desc>検索ウィンドウから「取り出し」を行ったアイテムを禁止状態にするかどうかを切り替えます。</ArchoStorage_ForbidOnRetrieve_Desc>
+
+  <!-- Inspect string -->
+  <ArchoStorage_InspectSummary>収納数: {0} ({1} グループ)</ArchoStorage_InspectSummary>
+  <ArchoStorage_InspectWealthOn>コロニー資産への計上: {0} (ON)</ArchoStorage_InspectWealthOn>
+  <ArchoStorage_InspectWealthOff>コロニー資産への計上: 除外 (OFF)</ArchoStorage_InspectWealthOff>
+  <ArchoStorage_InspectRefrigActive>クライオ冷却: 稼働中 ({0} W)</ArchoStorage_InspectRefrigActive>
+  <ArchoStorage_InspectRefrigSuspended>クライオ冷却: 電力不足で一時停止中 (必要電力: {0} W)</ArchoStorage_InspectRefrigSuspended>
+  <ArchoStorage_InspectRefrigOff>クライオ冷却: OFF (0 W)</ArchoStorage_InspectRefrigOff>
+
+  <!-- Search Window -->
+  <ArchoStorage_SearchWindow_Title>ArchoStorage 内容一覧</ArchoStorage_SearchWindow_Title>
+  <ArchoStorage_SearchPlaceholder>アイテム名・defName・素材・説明文で検索...</ArchoStorage_SearchPlaceholder>
+  <ArchoStorage_ClearSearch>クリア</ArchoStorage_ClearSearch>
+  <ArchoStorage_CategoryAll>すべてのカテゴリ</ArchoStorage_CategoryAll>
+  <ArchoStorage_CategoryLabel>カテゴリ: {0}</ArchoStorage_CategoryLabel>
+  <ArchoStorage_ItemCountFormat>x{0}</ArchoStorage_ItemCountFormat>
+  <ArchoStorage_ReservedSuffix> ({0} 予約中)</ArchoStorage_ReservedSuffix>
+  <ArchoStorage_NoItemsFound>該当するアイテムはありません。</ArchoStorage_NoItemsFound>
+  <ArchoStorage_SelectItemPrompt>左のリストからアイテムを選択すると詳細と操作が表示されます。</ArchoStorage_SelectItemPrompt>
+
+  <ArchoStorage_AttributesHeader>属性情報</ArchoStorage_AttributesHeader>
+  <ArchoStorage_AttrCategory>カテゴリ</ArchoStorage_AttrCategory>
+  <ArchoStorage_AttrStuff>素材</ArchoStorage_AttrStuff>
+  <ArchoStorage_AttrQuality>品質</ArchoStorage_AttrQuality>
+  <ArchoStorage_AttrHitPoints>耐久値</ArchoStorage_AttrHitPoints>
+  <ArchoStorage_AttrMarketValue>市場価値</ArchoStorage_AttrMarketValue>
+  <ArchoStorage_AttrMarketValueFormat>単価 {0} (合計 {1})</ArchoStorage_AttrMarketValueFormat>
+  <ArchoStorage_AttrMass>重量</ArchoStorage_AttrMass>
+  <ArchoStorage_AttrStackLimit>スタック上限</ArchoStorage_AttrStackLimit>
+  <ArchoStorage_AttrTainted>死者の衣</ArchoStorage_AttrTainted>
+  <ArchoStorage_AttrBiocoded>生体認証</ArchoStorage_AttrBiocoded>
+  <ArchoStorage_AttrRotState>鮮度</ArchoStorage_AttrRotState>
+  <ArchoStorage_AttrNutrition>栄養価</ArchoStorage_AttrNutrition>
+  <ArchoStorage_AttrArmor>防具性能 (鋭/鈍/熱)</ArchoStorage_AttrArmor>
+  <ArchoStorage_AttrYes>はい</ArchoStorage_AttrYes>
+  <ArchoStorage_AttrNone>なし</ArchoStorage_AttrNone>
+
+  <ArchoStorage_QuantityLabel>数量</ArchoStorage_QuantityLabel>
+  <ArchoStorage_QuantityNotice>空欄または 0 = 1スタック取り出し (最大 {0})</ArchoStorage_QuantityNotice>
+  <ArchoStorage_ButtonRetrieve>取り出し</ArchoStorage_ButtonRetrieve>
+  <ArchoStorage_ButtonEquip>装備</ArchoStorage_ButtonEquip>
+  <ArchoStorage_ButtonEquipSidearm>サイドアームとして装備</ArchoStorage_ButtonEquipSidearm>
+  <ArchoStorage_NoEligibleColonists>装備可能な入植者がいません。</ArchoStorage_NoEligibleColonists>
+  <ArchoStorage_RetrievedMessage>{0} x{1} を取り出しました。</ArchoStorage_RetrievedMessage>
+  <ArchoStorage_EquipOrderedMessage>{0} に {1} の装備を指示しました。</ArchoStorage_EquipOrderedMessage>
+  <ArchoStorage_SidearmOrderedMessage>{0} に {1} のサイドアーム装備を指示しました。</ArchoStorage_SidearmOrderedMessage>
+  <ArchoStorage_InfoButtonTooltip>詳細を表示</ArchoStorage_InfoButtonTooltip>
+
+</LanguageData>

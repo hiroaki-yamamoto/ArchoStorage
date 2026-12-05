@@ -13,47 +13,90 @@ content: Detailed technical and functional specification for the ArchoStorage Ri
 - **Target Framework**: `.NET 10.0` (`net10.0`)
 - **Game Reference**: `Krafs.Rimworld.Ref` `1.7.5028`
 - **Patching Library**: `Lib.Harmony` `3.0.0-rc.10` (`ExcludeAssets="runtime"`, provided at runtime by RimWorld Harmony mod)
-- **Solution / Project**: `ArchoStorage.slnx` / `ArchoStorage/ArchoStorage.csproj`
+- **Solution / Projects**: `ArchoStorage.slnx` (`ArchoStorage/ArchoStorage.csproj`, `ArchoStorage.Tests/ArchoStorage.Tests.csproj`)
 - **Compiled Output**: `1.7/Assemblies/ArchoStorage.dll` (Release build)
 
 ## 1.2 Mod Directory Layout
+
+`LoadFolders.xml` mounts `/` (shared `Languages`, `Textures`) and `1.7` (`1.7/Assemblies`, `1.7/Defs`) for RimWorld 1.7:
 
 ```text
 ArchoStorage/ (mod root)
 ├── About/
 │   └── About.xml
 ├── LoadFolders.xml
-└── 1.7/
-    ├── Assemblies/
-    │   └── ArchoStorage.dll
-    ├── Defs/
-    │   ├── ResearchProjectDefs/
-    │   │   └── ResearchProjects_ArchoStorage.xml
-    │   ├── ThingDefs_Buildings/
-    │   │   └── Buildings_ArchoStorage.xml
-    │   └── JobDefs/
-    │       └── Jobs_ArchoStorage.xml
-    ├── Languages/
-    │   └── English/
-    │       └── Keyed/
-    │           └── ArchoStorage_Keys.xml
-    └── Textures/
-        ├── Things/
-        │   └── Building/
-        │       └── ArchoStorage/
-        │           ├── ArchoStorage_Off_north.png
-        │           ├── ArchoStorage_Off_east.png
-        │           ├── ArchoStorage_Off_south.png
-        │           ├── ArchoStorage_Off_west.png
-        │           ├── ArchoStorage_On_north.png
-        │           ├── ArchoStorage_On_east.png
-        │           ├── ArchoStorage_On_south.png
-        │           └── ArchoStorage_On_west.png
-        └── UI/
-            └── Commands/
-                ├── CheckContents.png
-                ├── WealthCount.png
-                └── Refrigeration.png
+├── global.json
+├── ArchoStorage.slnx
+├── 1.7/
+│   ├── Assemblies/
+│   │   └── ArchoStorage.dll
+│   └── Defs/
+│       ├── JobDefs/
+│       │   └── Jobs_ArchoStorage.xml
+│       ├── ResearchProjectDefs/
+│       │   └── ResearchProjects_ArchoStorage.xml
+│       └── ThingDefs_Buildings/
+│           └── Buildings_ArchoStorage.xml
+├── Languages/
+│   ├── English/
+│   │   └── Keyed/
+│   │       └── ArchoStorage_Keys.xml
+│   └── Japanese/
+│       └── Keyed/
+│           └── ArchoStorage_Keys.xml
+├── Textures/
+│   ├── Things/
+│   │   └── Building/
+│   │       └── ArchoStorage/
+│   │           ├── ArchoStorage_Off_east.png
+│   │           ├── ArchoStorage_Off_north.png
+│   │           ├── ArchoStorage_Off_south.png
+│   │           ├── ArchoStorage_Off_west.png
+│   │           ├── ArchoStorage_On_east.png
+│   │           ├── ArchoStorage_On_north.png
+│   │           ├── ArchoStorage_On_south.png
+│   │           └── ArchoStorage_On_west.png
+│   └── UI/
+│       └── Commands/
+│           ├── CheckContents.png
+│           ├── Refrigeration.png
+│           └── WealthCount.png
+├── ArchoStorage/
+│   ├── ArchoStorage.csproj
+│   ├── ArchoStorageMod.cs
+│   ├── Components/
+│   │   └── CompArchoGlower.cs
+│   ├── Core/
+│   │   ├── Building_ArchoStorage.cs
+│   │   ├── Command_ArchoToggle.cs
+│   │   ├── ItemGroupKeyFactory.cs
+│   │   ├── MapComponent_ArchoStorageRegistry.cs
+│   │   └── RimWorldItemAdapter.cs
+│   ├── Domain/
+│   │   ├── ItemGroupKey.cs
+│   │   ├── MultiSelectSwitchEvaluator.cs
+│   │   ├── QuantityResolver.cs
+│   │   ├── RefrigerationController.cs
+│   │   ├── StorageCatalog.cs
+│   │   └── VirtualReservation.cs
+│   ├── Integration/
+│   │   ├── ISidearmBridge.cs
+│   │   └── ReflectionSidearmBridge.cs
+│   ├── Jobs/
+│   │   └── JobDriver_EquipFromStorage.cs
+│   ├── Patches/
+│   │   ├── StorageHaulAndSearchPatches.cs
+│   │   ├── TradeAndCaravanPatches.cs
+│   │   └── WealthAndResourcePatches.cs
+│   └── UI/
+│       └── Dialog_ArchoStorageSearch.cs
+└── ArchoStorage.Tests/
+    ├── ArchoStorage.Tests.csproj
+    ├── ItemGroupKeyTests.cs
+    ├── MultiSelectSwitchTests.cs
+    ├── QuantityResolverTests.cs
+    ├── RefrigerationControllerTests.cs
+    └── StorageCatalogTests.cs
 ```
 
 ---
@@ -82,7 +125,7 @@ ArchoStorage/ (mod root)
 ## 2.3 Definition Files
 
 1. **Research Definition (`ResearchProjects_ArchoStorage.xml`)**: Unlocks the building.
-2. **Building Definition (`Buildings_ArchoStorage.xml`)**: Defines `ArchoStorage_Core` (`Building_ArchoStorage`), stats, build cost, `<minifiedDef>MinifiedThing</minifiedDef>`, `<thingCategories>`, `CompPowerTrader`, `StorageSettings`, and `GraphicData`.
+2. **Building Definition (`Buildings_ArchoStorage.xml`)**: Defines `ArchoStorage_Core` (`ArchoStorage.Core.Building_ArchoStorage`), `useHitPoints = false` (no HP attribute), `tickerType = Normal`, stats (excluding `MaxHitPoints`), build cost, `<minifiedDef>MinifiedThing</minifiedDef>`, `<thingCategories>`, `CompPowerTrader`, `StorageSettings`, and `GraphicData` (without `damageData`).
 3. **Job Definitions (`Jobs_ArchoStorage.xml`)**: Custom `JobDef`s if needed for direct equip / sidearm equip / container extraction orchestration.
 
 ---
@@ -100,9 +143,13 @@ ArchoStorage/ (mod root)
 ## 3.2 Building Behavior & Placement
 
 - **DefName**: `ArchoStorage_Core`
-- **ThingClass**: `ArchoStorage.Building_ArchoStorage` (inherits `Building_Storage`, implements `IThingHolder`)
+- **ThingClass**: `ArchoStorage.Core.Building_ArchoStorage` (inherits `Building_Storage`, implements `IThingHolder`)
 - **Size**: `2x2` (`<size>(2,2)</size>`)
 - **Rotatable**: `<rotatable>true</rotatable>`
+- **No Hit Points (HP Attribute Absent)**:
+  - The building object has no Hit Points attribute concept itself (`<useHitPoints>false</useHitPoints>`, `<drawDamagedOverlay>false</drawDamagedOverlay>`, `<repairable>false</repairable>`, no `<MaxHitPoints>` in `<statBases>`, and no `<damageData>` in `<graphicData>`).
+  - It displays no health bar, cannot take damage from combat/fire/explosions/deterioration, cannot be targeted for repair or tantrum smashing, and does not serialize HP in `ExposeData()`.
+  - A Harmony postfix on `StatWorker.ShouldShowFor` hides `StatDefOf.MaxHitPoints` when inspecting the `ArchoStorage_Core` definition in InfoCards.
 - **Wall-Mounted Item Non-Obstruction**:
   - Must **not** obstruct Pawns from installing, uninstalling, or repairing wall-mounted items (e.g., wall lamps, switches, vents, coolers) on adjacent walls.
   - Configure `<passability>PassThroughOnly</passability>`, `<pathCost>40</pathCost>` (or similar vanilla shelf value), `<fillPercent>0.5</fillPercent>`, `<castEdgeShadows>false</castEdgeShadows>`, and `<staticSunShadowHeight>0</staticSunShadowHeight>`.
@@ -118,7 +165,7 @@ ArchoStorage/ (mod root)
 - **Deconstruction & Destruction**:
   - **Deconstruct (`DestroyMode.Deconstruct`)**: When the building is deconstructed (via the Deconstruct command/job, distinct from Uninstall), all stored items inside `innerContainer` and `StorageCatalog` are **destroyed (vanish)** — they are **not** dropped onto the map.
     - Before `base.Destroy(DestroyMode.Deconstruct)`, release any `VirtualReservation`s, call `innerContainer.ClearAndDestroyContents(DestroyMode.Vanish)`, and clear `StorageCatalog` (resetting `TotalItemCount`, `TotalMarketValue`, and `PerishableBuckets` to `0`). Standard building construction material refund (`GenLeaving`) applies only to the building itself.
-  - **Combat / Accidental Destruction (`DestroyMode.KillFinalize`)**: If destroyed by damage rather than deconstruction, remaining contents are handled safely via stack-clamped `ThingOwner.TryDropAll` and `StorageCatalog.Clear()`.
+  - **Forced Destruction Fallback (`DestroyMode.KillFinalize`)**: Combat/damage destruction cannot occur because the object has no HP attribute; however, if forced destruction occurs via engine events (such as overhead mountain roof collapse or dev tools), remaining contents are handled safely via stack-clamped `ThingOwner.TryDropAll` and `StorageCatalog.Clear()`.
 
 ## 3.3 Storage Architecture & High-Scale Performance (50,000+ Items)
 
@@ -307,12 +354,12 @@ Opening via **Check Contents** displays a modal/resizable RimWorld `Window` cont
 | `Dialog_ArchoStorageSearch` | RimWorld `Window` implementing search, category filter, virtualized list, item details/attributes, quantity input, Retrieve, Equip, and Equip as Sidearm actions. |
 | `Command_ArchoToggle` | Custom `Command_Toggle` handling multi-selection mixed-state ("treated as OFF") evaluation and synchronized bulk toggle. |
 | `ISidearmBridge` / `ReflectionSidearmBridge` | Soft-dependency adapter detecting Simple Sidearms / Simple Sidearms - Reworked via `LoadedModManager` / reflection with no hard DLL dependency. |
-| `HarmonyPatches/*` | Focused Harmony patches for `WealthWatcher` (including `MinifiedThing`-wrapped `Building_ArchoStorage`), `ResourceCounter`, `StoreUtility`, `WorkGiver_DoBill`, `GenClosest`, `TradeUtility`, and `TransferableUtility`. |
+| `ArchoStorage/Patches/*` | Focused Harmony patches (`BuildingStatsPatches`, `WealthAndResourcePatches`, `StorageHaulAndSearchPatches`, `TradeAndCaravanPatches`) for hiding `MaxHitPoints` on `ArchoStorage_Core`, `WealthWatcher` (including `MinifiedThing`-wrapped `Building_ArchoStorage`), `ResourceCounter`, `StoreUtility`, `WorkGiver_DoBill`, `GenClosest`, `TradeUtility`, and `TransferableUtility`. |
 
 ## 4.2 Serialization (`ExposeData`) Schema
 
 `Building_ArchoStorage.ExposeData()` persists:
-- `base.ExposeData()` (position, rotation, `StorageSettings`, hit points, etc.)
+- `base.ExposeData()` (position, rotation, `StorageSettings`, etc.; no hit points because `useHitPoints` is `false`)
 - `innerContainer` (`Scribe_Deep.Look`)
 - `wealthCountEnabled` (`Scribe_Values`, default `true`)
 - `refrigerationEnabled` (`Scribe_Values`, default `true`)
@@ -355,6 +402,7 @@ Decouple pure C# domain logic from Unity/RimWorld runtime dependencies so unit t
 6. **Simple Sidearms Test**: Test with neither installed (button disabled), Simple Sidearms installed (button enabled for weapons, equips as sidearm), and Simple Sidearms - Reworked installed (button enabled for weapons, equips as sidearm).
 7. **Uninstall / Reinstall Test**: Store mixed stackable and non-stackable items (and test with 50,000 items), Uninstall `ArchoStorage_Core`, verify no stored items drop on the floor, verify Pawns cannot target the uninstalled storage and TPS/wealth recount stays `$O(1)$`, save/reload while minified, then Reinstall and verify all items, counts, switch states, and storage filters are intact.
 8. **Deconstruct Item Destruction Test**: Store items in `ArchoStorage_Core`, designate and complete **Deconstruct** (not Uninstall), and verify all stored items vanish completely (zero stored items dropped on the map, colony wealth and resource counts reflect their removal).
+9. **No-HP Building Verification**: Inspect `ArchoStorage_Core` both in the Architect InfoCard and when placed on the map; verify no Hit Points / Max Hit Points stat or health bar appears, pawns cannot repair it, and attacks/explosions/fire deal no damage.
 
 ## 5.3 Requirements Traceability Matrix
 
@@ -363,7 +411,7 @@ Decouple pure C# domain logic from Unity/RimWorld runtime dependencies so unit t
 | Rotatable textures & Archonexus style, OFF/ON visuals | §2.1, §3.2 |
 | Command palette textures (Check, Wealth, Refrigeration, Forbid) | §2.2, §3.6 |
 | Research (Ultratech, Complex furniture, 5,520 cost) | §3.1 |
-| 2x2 size, wall-mounted item non-obstruction | §3.2 |
+| 2x2 size, wall-mounted item non-obstruction, no HP attribute | §3.2 |
 | Uninstall / Reinstall support (preserve contents) | §2.3, §3.2, §3.4, §3.5, §4.2 |
 | Deconstruct destroys stored items (not Uninstall) | §3.2, §4.1 |
 | Unlimited capacity & 50,000 robes performance | §3.3 |

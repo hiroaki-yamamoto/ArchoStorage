@@ -1,0 +1,760 @@
+using System;
+using System.Collections.Generic;
+
+namespace ArchoStorage.Domain
+{
+  /// <summary>
+  /// Abstraction over stored item instances so <see cref="StorageCatalog{TItem}"/>
+  /// can operate identically on RimWorld Things in-game and lightweight fakes in unit tests.
+  /// </summary>
+  /// <typeparam name="TItem">Item entity type.</typeparam>
+  public interface IItemAdapter<TItem>
+  {
+    /// <summary>Gets the current stack count of <paramref name="item"/>.</summary>
+    int GetStackCount(TItem item);
+
+    /// <summary>Gets the vanilla max stack limit of <paramref name="item"/>.</summary>
+    int GetStackLimit(TItem item);
+
+    /// <summary>Gets the unit market value of a single unit of <paramref name="item"/>.</summary>
+    double GetUnitMarketValue(TItem item);
+
+    /// <summary>
+    /// Attempts to merge <paramref name="incoming"/> into <paramref name="target"/>
+    /// bypassing vanilla stack limits.
+    /// </summary>
+    /// <returns>True if <paramref name="incoming"/> was fully absorbed into <paramref name="target"/>.</returns>
+    bool TryMergeUnlimited(TItem target, TItem incoming);
+
+    /// <summary>
+    /// Splits off <paramref name="count"/> units from <paramref name="source"/> into a new item instance.
+    /// When <paramref name="count"/> equals the full stack count, returns <paramref name="source"/> directly.
+    /// </summary>
+    TItem SplitOff(TItem source, int count);
+  }
+
+  /// <summary>
+  /// Immutable read snapshot of a single grouped entry in <see cref="StorageCatalog{TItem}"/>.
+  /// </summary>
+  /// <typeparam name="TItem">Item entity type.</typeparam>
+  public sealed class StorageBucketSnapshot<TItem>
+  {
+    /// <summary>
+    /// Initializes a new <see cref="StorageBucketSnapshot{TItem}"/>.
+    /// </summary>
+    public StorageBucketSnapshot(
+      ItemGroupKey key,
+      TItem representative,
+      long totalCount,
+      long reservedCount,
+      double unitMarketValue,
+      int stackLimit,
+      bool isPerishable)
+    {
+      Key = key;
+      Representative = representative;
+      TotalCount = totalCount;
+      ReservedCount = reservedCount;
+      UnitMarketValue = unitMarketValue;
+      StackLimit = stackLimit;
+      IsPerishable = isPerishable;
+    }
+
+    /// <summary>Canonical group key.</summary>
+    public ItemGroupKey Key { get; }
+
+    /// <summary>Representative item instance for UI rendering and stats.</summary>
+    public TItem Representative { get; }
+
+    /// <summary>Total stored unit count across all stacks/instances in the group.</summary>
+    public long TotalCount { get; }
+
+    /// <summary>Units currently claimed by active virtual reservations.</summary>
+    public long ReservedCount { get; }
+
+    /// <summary>Unreserved units available for retrieval or new jobs.</summary>
+    public long AvailableCount => Math.Max(0L, TotalCount - ReservedCount);
+
+    /// <summary>Cached market value per unit.</summary>
+    public double UnitMarketValue { get; }
+
+    /// <summary>Total market value of this group.</summary>
+    public double TotalMarketValue => UnitMarketValue * TotalCount;
+
+    /// <summary>Vanilla stack limit for this item type.</summary>
+    public int StackLimit { get; }
+
+    /// <summary>True if the bucket contains perishable/meltable items.</summary>
+    public bool IsPerishable { get; }
+  }
+
+  /// <summary>
+  /// Thread-safe, O(1)-indexed catalog of stored items supporting unlimited
+  /// capacity, virtual stack merging for stackables, O(1) cached item count and
+  /// market value totals, perishable-only tracking, and virtual job reservations.
+  /// </summary>
+  /// <typeparam name="TItem">Item entity type.</typeparam>
+  public sealed class StorageCatalog<TItem>
+  {
+    private const int VirtualMergeCap = 1_000_000_000;
+
+    private sealed class Bucket
+    {
+      public Bucket(ItemGroupKey key, double unitMarketValue, int stackLimit, bool isPerishable)
+      {
+        Key = key;
+        UnitMarketValue = unitMarketValue;
+        StackLimit = Math.Max(1, stackLimit);
+        IsPerishable = isPerishable;
+      }
+
+      public ItemGroupKey Key { get; }
+      public List<TItem> Items { get; } = new();
+      public long TotalCount { get; set; }
+      public long ReservedCount { get; set; }
+      public double UnitMarketValue { get; set; }
+      public int StackLimit { get; }
+      public bool IsPerishable { get; }
+      public long AvailableCount => Math.Max(0L, TotalCount - ReservedCount);
+    }
+
+    private readonly record struct ReservationKey(int JobId, ItemGroupKey ItemKey);
+
+    private readonly IItemAdapter<TItem> _adapter;
+    private readonly object _syncRoot = new();
+    private readonly Dictionary<ItemGroupKey, Bucket> _buckets = new();
+    private readonly Dictionary<string, HashSet<ItemGroupKey>> _keysByDef =
+      new(StringComparer.Ordinal);
+    private readonly HashSet<ItemGroupKey> _perishableKeys = new();
+    private readonly Dictionary<ReservationKey, VirtualReservation> _reservations = new();
+    private readonly Dictionary<int, HashSet<ItemGroupKey>> _reservationKeysByJob = new();
+
+    private long _totalItemCount;
+    private double _totalMarketValue;
+
+    /// <summary>
+    /// Initializes a new <see cref="StorageCatalog{TItem}"/>.
+    /// </summary>
+    /// <param name="adapter">Adapter mediating stack count, market value, merging, and splitting.</param>
+    public StorageCatalog(IItemAdapter<TItem> adapter)
+    {
+      _adapter = adapter ?? throw new ArgumentNullException(nameof(adapter));
+    }
+
+    /// <summary>Total stored item units across all groups in O(1).</summary>
+    public long TotalItemCount
+    {
+      get
+      {
+        lock (_syncRoot)
+        {
+          return _totalItemCount;
+        }
+      }
+    }
+
+    /// <summary>Total cached market value across all stored items in O(1).</summary>
+    public double TotalMarketValue
+    {
+      get
+      {
+        lock (_syncRoot)
+        {
+          return _totalMarketValue;
+        }
+      }
+    }
+
+    /// <summary>Number of distinct item attribute groups.</summary>
+    public int DistinctGroupCount
+    {
+      get
+      {
+        lock (_syncRoot)
+        {
+          return _buckets.Count;
+        }
+      }
+    }
+
+    /// <summary>Number of distinct perishable groups.</summary>
+    public int PerishableGroupCount
+    {
+      get
+      {
+        lock (_syncRoot)
+        {
+          return _perishableKeys.Count;
+        }
+      }
+    }
+
+    /// <summary>
+    /// Adds an item to the catalog, virtually merging stackable items into an
+    /// existing bucket entry when possible.
+    /// </summary>
+    /// <param name="item">Item instance to store.</param>
+    /// <param name="key">Canonical group key for <paramref name="item"/>.</param>
+    /// <param name="isPerishable">True if item can rot or melt.</param>
+    /// <returns>True if <paramref name="item"/> was absorbed into an existing stack instance; false if stored as a distinct reference.</returns>
+    public bool Add(TItem item, ItemGroupKey key, bool isPerishable)
+    {
+      if (item is null)
+      {
+        throw new ArgumentNullException(nameof(item));
+      }
+
+      int count = _adapter.GetStackCount(item);
+      if (count <= 0)
+      {
+        return false;
+      }
+
+      double unitValue = _adapter.GetUnitMarketValue(item);
+      int stackLimit = _adapter.GetStackLimit(item);
+
+      lock (_syncRoot)
+      {
+        if (!_buckets.TryGetValue(key, out Bucket? bucket))
+        {
+          bucket = new Bucket(key, unitValue, stackLimit, isPerishable);
+          _buckets.Add(key, bucket);
+
+          if (!_keysByDef.TryGetValue(key.DefName, out HashSet<ItemGroupKey>? defKeys))
+          {
+            defKeys = new HashSet<ItemGroupKey>();
+            _keysByDef.Add(key.DefName, defKeys);
+          }
+
+          defKeys.Add(key);
+          if (isPerishable)
+          {
+            _perishableKeys.Add(key);
+          }
+        }
+
+        bool absorbed = false;
+        if (bucket.StackLimit > 1 && bucket.Items.Count > 0)
+        {
+          TItem tail = bucket.Items[^1];
+          int tailCount = _adapter.GetStackCount(tail);
+          if (tailCount <= VirtualMergeCap - count)
+          {
+            absorbed = _adapter.TryMergeUnlimited(tail, item);
+          }
+        }
+
+        if (!absorbed)
+        {
+          bucket.Items.Add(item);
+        }
+
+        bucket.TotalCount += count;
+        _totalItemCount += count;
+        _totalMarketValue += unitValue * count;
+        return absorbed;
+      }
+    }
+
+    /// <summary>
+    /// Attempts to place a virtual reservation on <paramref name="quantity"/> units
+    /// of <paramref name="key"/> for <paramref name="jobId"/>.
+    /// </summary>
+    public bool TryReserve(int jobId, string pawnId, ItemGroupKey key, long quantity)
+    {
+      if (quantity <= 0)
+      {
+        return false;
+      }
+
+      lock (_syncRoot)
+      {
+        if (!_buckets.TryGetValue(key, out Bucket? bucket))
+        {
+          return false;
+        }
+
+        var resKey = new ReservationKey(jobId, key);
+        if (_reservations.TryGetValue(resKey, out VirtualReservation existing))
+        {
+          if (existing.Quantity >= quantity)
+          {
+            return true;
+          }
+
+          long delta = quantity - existing.Quantity;
+          if (bucket.AvailableCount < delta)
+          {
+            return false;
+          }
+
+          _reservations[resKey] = new VirtualReservation(jobId, pawnId, key, quantity);
+          bucket.ReservedCount += delta;
+          return true;
+        }
+
+        if (bucket.AvailableCount < quantity)
+        {
+          return false;
+        }
+
+        var reservation = new VirtualReservation(jobId, pawnId, key, quantity);
+        _reservations.Add(resKey, reservation);
+        if (!_reservationKeysByJob.TryGetValue(jobId, out HashSet<ItemGroupKey>? jobKeys))
+        {
+          jobKeys = new HashSet<ItemGroupKey>();
+          _reservationKeysByJob.Add(jobId, jobKeys);
+        }
+
+        jobKeys.Add(key);
+        bucket.ReservedCount += quantity;
+        return true;
+      }
+    }
+
+    /// <summary>
+    /// Releases any active virtual reservations associated with <paramref name="jobId"/>.
+    /// </summary>
+    /// <returns>The quantity released, or 0 if no reservation existed.</returns>
+    public long ReleaseReservation(int jobId)
+    {
+      lock (_syncRoot)
+      {
+        if (!_reservationKeysByJob.Remove(jobId, out HashSet<ItemGroupKey>? jobKeys))
+        {
+          return 0;
+        }
+
+        long released = 0;
+        foreach (ItemGroupKey key in jobKeys)
+        {
+          if (_reservations.Remove(new ReservationKey(jobId, key), out VirtualReservation reservation))
+          {
+            released += reservation.Quantity;
+            if (_buckets.TryGetValue(reservation.Key, out Bucket? bucket))
+            {
+              bucket.ReservedCount = Math.Max(0L, bucket.ReservedCount - reservation.Quantity);
+            }
+          }
+        }
+
+        return released;
+      }
+    }
+
+    /// <summary>
+    /// Extracts up to <paramref name="requestedQuantity"/> units from <paramref name="key"/>,
+    /// splitting stacks cleanly so each returned item obeys its vanilla stack limit.
+    /// </summary>
+    /// <param name="key">Target group key.</param>
+    /// <param name="requestedQuantity">Maximum units to extract.</param>
+    /// <param name="releaseJobId">Optional job ID whose virtual reservation should be released first.</param>
+    /// <param name="allowReserved">Whether unreserved-check is bypassed when extracting.</param>
+    /// <returns>List of extracted item stacks ready to place on the map or give to a pawn.</returns>
+    public IReadOnlyList<TItem> Extract(
+      ItemGroupKey key,
+      long requestedQuantity,
+      int? releaseJobId = null,
+      bool allowReserved = false)
+    {
+      if (requestedQuantity <= 0)
+      {
+        return Array.Empty<TItem>();
+      }
+
+      lock (_syncRoot)
+      {
+        if (releaseJobId.HasValue
+          && _reservations.Remove(new ReservationKey(releaseJobId.Value, key), out VirtualReservation res))
+        {
+          if (_reservationKeysByJob.TryGetValue(releaseJobId.Value, out HashSet<ItemGroupKey>? jobKeys))
+          {
+            jobKeys.Remove(key);
+            if (jobKeys.Count == 0)
+            {
+              _reservationKeysByJob.Remove(releaseJobId.Value);
+            }
+          }
+
+          if (_buckets.TryGetValue(res.Key, out Bucket? resBucket))
+          {
+            resBucket.ReservedCount = Math.Max(0L, resBucket.ReservedCount - res.Quantity);
+          }
+        }
+
+        if (!_buckets.TryGetValue(key, out Bucket? bucket) || bucket.TotalCount <= 0)
+        {
+          return Array.Empty<TItem>();
+        }
+
+        long maxExtractable = allowReserved ? bucket.TotalCount : bucket.AvailableCount;
+        long remaining = Math.Min(requestedQuantity, maxExtractable);
+        if (remaining <= 0)
+        {
+          return Array.Empty<TItem>();
+        }
+
+        var extracted = new List<TItem>();
+        long removedTotal = 0;
+
+        while (remaining > 0 && bucket.Items.Count > 0)
+        {
+          int lastIndex = bucket.Items.Count - 1;
+          TItem source = bucket.Items[lastIndex];
+          int sourceCount = _adapter.GetStackCount(source);
+
+          if (sourceCount <= 0)
+          {
+            bucket.Items.RemoveAt(lastIndex);
+            continue;
+          }
+
+          int stepLimit = bucket.StackLimit;
+          int take = (int)Math.Min(remaining, Math.Min(sourceCount, stepLimit));
+
+          if (take == sourceCount)
+          {
+            bucket.Items.RemoveAt(lastIndex);
+            extracted.Add(source);
+          }
+          else
+          {
+            TItem piece = _adapter.SplitOff(source, take);
+            extracted.Add(piece);
+          }
+
+          remaining -= take;
+          removedTotal += take;
+        }
+
+        bucket.TotalCount -= removedTotal;
+        _totalItemCount = Math.Max(0L, _totalItemCount - removedTotal);
+        _totalMarketValue = Math.Max(0d, _totalMarketValue - (bucket.UnitMarketValue * removedTotal));
+
+        if (bucket.TotalCount <= 0 || bucket.Items.Count == 0)
+        {
+          RemoveBucketInternal(key, bucket);
+        }
+
+        if (_buckets.Count == 0)
+        {
+          _totalItemCount = 0;
+          _totalMarketValue = 0d;
+        }
+
+        return extracted;
+      }
+    }
+
+    /// <summary>
+    /// Removes a specific item instance directly (e.g., if spoiled or destroyed internally).
+    /// </summary>
+    public bool RemoveExactItem(TItem item, ItemGroupKey key)
+    {
+      if (item is null)
+      {
+        return false;
+      }
+
+      lock (_syncRoot)
+      {
+        if (!_buckets.TryGetValue(key, out Bucket? bucket))
+        {
+          return false;
+        }
+
+        int idx = bucket.Items.IndexOf(item);
+        if (idx < 0)
+        {
+          return false;
+        }
+
+        int count = _adapter.GetStackCount(item);
+        bucket.Items.RemoveAt(idx);
+        bucket.TotalCount = Math.Max(0L, bucket.TotalCount - count);
+        _totalItemCount = Math.Max(0L, _totalItemCount - count);
+        _totalMarketValue = Math.Max(0d, _totalMarketValue - (bucket.UnitMarketValue * count));
+
+        if (bucket.TotalCount <= 0 || bucket.Items.Count == 0)
+        {
+          RemoveBucketInternal(key, bucket);
+        }
+
+        return true;
+      }
+    }
+
+    /// <summary>
+    /// Returns true if the catalog contains at least one unreserved item matching <paramref name="defName"/>.
+    /// </summary>
+    public bool ContainsAvailableDef(string defName)
+    {
+      return GetAvailableCountByDef(defName) > 0;
+    }
+
+    /// <summary>
+    /// Returns total unreserved count for a given <paramref name="defName"/>.
+    /// </summary>
+    public long GetAvailableCountByDef(string defName)
+    {
+      if (string.IsNullOrEmpty(defName))
+      {
+        return 0;
+      }
+
+      lock (_syncRoot)
+      {
+        if (!_keysByDef.TryGetValue(defName, out HashSet<ItemGroupKey>? keys))
+        {
+          return 0;
+        }
+
+        long sum = 0;
+        foreach (ItemGroupKey key in keys)
+        {
+          if (_buckets.TryGetValue(key, out Bucket? bucket))
+          {
+            sum += bucket.AvailableCount;
+          }
+        }
+
+        return sum;
+      }
+    }
+
+    /// <summary>
+    /// Returns total stored count (including reserved) for a given <paramref name="defName"/>.
+    /// </summary>
+    public long GetTotalCountByDef(string defName)
+    {
+      if (string.IsNullOrEmpty(defName))
+      {
+        return 0;
+      }
+
+      lock (_syncRoot)
+      {
+        if (!_keysByDef.TryGetValue(defName, out HashSet<ItemGroupKey>? keys))
+        {
+          return 0;
+        }
+
+        long sum = 0;
+        foreach (ItemGroupKey key in keys)
+        {
+          if (_buckets.TryGetValue(key, out Bucket? bucket))
+          {
+            sum += bucket.TotalCount;
+          }
+        }
+
+        return sum;
+      }
+    }
+
+    /// <summary>
+    /// Returns all currently stored defNames in the catalog.
+    /// </summary>
+    public IReadOnlyList<string> GetStoredDefNames()
+    {
+      lock (_syncRoot)
+      {
+        var result = new List<string>(_keysByDef.Count);
+        foreach (string defName in _keysByDef.Keys)
+        {
+          result.Add(defName);
+        }
+
+        return result;
+      }
+    }
+
+    /// <summary>
+    /// Returns an immutable thread-safe snapshot of all stored buckets.
+    /// </summary>
+    public IReadOnlyList<StorageBucketSnapshot<TItem>> GetSnapshots()
+    {
+      lock (_syncRoot)
+      {
+        var snapshots = new List<StorageBucketSnapshot<TItem>>(_buckets.Count);
+        foreach (Bucket bucket in _buckets.Values)
+        {
+          if (bucket.Items.Count == 0 || bucket.TotalCount <= 0)
+          {
+            continue;
+          }
+
+          snapshots.Add(new StorageBucketSnapshot<TItem>(
+            bucket.Key,
+            bucket.Items[0],
+            bucket.TotalCount,
+            bucket.ReservedCount,
+            bucket.UnitMarketValue,
+            bucket.StackLimit,
+            bucket.IsPerishable));
+        }
+
+        return snapshots;
+      }
+    }
+
+    /// <summary>
+    /// Returns snapshots for buckets belonging to <paramref name="defName"/>.
+    /// </summary>
+    public IReadOnlyList<StorageBucketSnapshot<TItem>> GetSnapshotsByDef(string defName)
+    {
+      if (string.IsNullOrEmpty(defName))
+      {
+        return Array.Empty<StorageBucketSnapshot<TItem>>();
+      }
+
+      lock (_syncRoot)
+      {
+        if (!_keysByDef.TryGetValue(defName, out HashSet<ItemGroupKey>? keys))
+        {
+          return Array.Empty<StorageBucketSnapshot<TItem>>();
+        }
+
+        var snapshots = new List<StorageBucketSnapshot<TItem>>(keys.Count);
+        foreach (ItemGroupKey key in keys)
+        {
+          if (_buckets.TryGetValue(key, out Bucket? bucket)
+            && bucket.Items.Count > 0
+            && bucket.TotalCount > 0)
+          {
+            snapshots.Add(new StorageBucketSnapshot<TItem>(
+              bucket.Key,
+              bucket.Items[0],
+              bucket.TotalCount,
+              bucket.ReservedCount,
+              bucket.UnitMarketValue,
+              bucket.StackLimit,
+              bucket.IsPerishable));
+          }
+        }
+
+        return snapshots;
+      }
+    }
+
+    /// <summary>
+    /// Copies references of items currently in perishable buckets so only
+    /// perishable items are processed during rot/melt ticks.
+    /// </summary>
+    public IReadOnlyList<(ItemGroupKey Key, List<TItem> Items)> GetPerishableItemsSnapshot()
+    {
+      lock (_syncRoot)
+      {
+        if (_perishableKeys.Count == 0)
+        {
+          return Array.Empty<(ItemGroupKey, List<TItem>)>();
+        }
+
+        var list = new List<(ItemGroupKey, List<TItem>)>(_perishableKeys.Count);
+        foreach (ItemGroupKey key in _perishableKeys)
+        {
+          if (_buckets.TryGetValue(key, out Bucket? bucket) && bucket.Items.Count > 0)
+          {
+            list.Add((key, new List<TItem>(bucket.Items)));
+          }
+        }
+
+        return list;
+      }
+    }
+
+    /// <summary>
+    /// Clears all virtual reservations (e.g., on building despawn/uninstall).
+    /// </summary>
+    public void ClearAllReservations()
+    {
+      lock (_syncRoot)
+      {
+        _reservations.Clear();
+        _reservationKeysByJob.Clear();
+        foreach (Bucket bucket in _buckets.Values)
+        {
+          bucket.ReservedCount = 0;
+        }
+      }
+    }
+
+    /// <summary>
+    /// Recalculates total market value in place using current adapter prices.
+    /// </summary>
+    public void RefreshMarketValues()
+    {
+      lock (_syncRoot)
+      {
+        double total = 0d;
+        foreach (Bucket bucket in _buckets.Values)
+        {
+          if (bucket.Items.Count > 0)
+          {
+            bucket.UnitMarketValue = _adapter.GetUnitMarketValue(bucket.Items[0]);
+            total += bucket.UnitMarketValue * bucket.TotalCount;
+          }
+        }
+
+        _totalMarketValue = total;
+      }
+    }
+
+    /// <summary>
+    /// Clears all stored buckets, counts, market value, and reservations in O(1) amortized.
+    /// </summary>
+    public void Clear()
+    {
+      lock (_syncRoot)
+      {
+        _buckets.Clear();
+        _keysByDef.Clear();
+        _perishableKeys.Clear();
+        _reservations.Clear();
+        _reservationKeysByJob.Clear();
+        _totalItemCount = 0;
+        _totalMarketValue = 0d;
+      }
+    }
+
+    private void RemoveBucketInternal(ItemGroupKey key, Bucket bucket)
+    {
+      _buckets.Remove(key);
+      _perishableKeys.Remove(key);
+
+      if (_keysByDef.TryGetValue(key.DefName, out HashSet<ItemGroupKey>? defKeys))
+      {
+        defKeys.Remove(key);
+        if (defKeys.Count == 0)
+        {
+          _keysByDef.Remove(key.DefName);
+        }
+      }
+
+      if (bucket.ReservedCount > 0)
+      {
+        var toRemove = new List<ReservationKey>();
+        foreach (KeyValuePair<ReservationKey, VirtualReservation> kvp in _reservations)
+        {
+          if (kvp.Key.ItemKey.Equals(key))
+          {
+            toRemove.Add(kvp.Key);
+          }
+        }
+
+        foreach (ReservationKey resKey in toRemove)
+        {
+          _reservations.Remove(resKey);
+          if (_reservationKeysByJob.TryGetValue(resKey.JobId, out HashSet<ItemGroupKey>? jobKeys))
+          {
+            jobKeys.Remove(resKey.ItemKey);
+            if (jobKeys.Count == 0)
+            {
+              _reservationKeysByJob.Remove(resKey.JobId);
+            }
+          }
+        }
+      }
+    }
+  }
+}

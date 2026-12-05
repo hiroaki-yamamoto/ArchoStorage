@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Defs>
+
+  <JobDef>
+    <defName>ArchoStorage_EquipFromStorage</defName>
+    <driverClass>ArchoStorage.JobDriver_EquipFromStorage</driverClass>
+    <reportString>equipping item from archostorage.</reportString>
+    <allowOpportunisticPrefix>true</allowOpportunisticPrefix>
+  </JobDef>
+
+  <JobDef>
+    <defName>ArchoStorage_EquipSidearmFromStorage</defName>
+    <driverClass>ArchoStorage.JobDriver_EquipSidearmFromStorage</driverClass>
+    <reportString>equipping sidearm from archostorage.</reportString>
+    <allowOpportunisticPrefix>true</allowOpportunisticPrefix>
+  </JobDef>
+
+</Defs>

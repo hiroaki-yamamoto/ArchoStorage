@@ -71,6 +71,7 @@ This library aims to create a mod for RimWorld that provides high-capacity stora
 ## Object
 
 - The object is rotatable
+- The object has no Hit Points (HP) attribute concept itself (it has no HP stat, cannot take damage, cannot be repaired, and cannot be destroyed by HP depletion)
 - Even when placed next to a wall, it does not obstruct Pawns from installing, uninstalling, or repairing wall-mounted items
 - The object functions as a storage building like a shelf.
   - Has the default storage filter and link functions

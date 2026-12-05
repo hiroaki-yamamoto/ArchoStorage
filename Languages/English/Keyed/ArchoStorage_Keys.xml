@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LanguageData>
+
+  <!-- Gizmos -->
+  <ArchoStorage_CheckContents_Label>Check contents</ArchoStorage_CheckContents_Label>
+  <ArchoStorage_CheckContents_Desc>Open the search window to inspect, retrieve, or equip items stored in this archostorage core.</ArchoStorage_CheckContents_Desc>
+
+  <ArchoStorage_WealthCount_Label>Count wealth</ArchoStorage_WealthCount_Label>
+  <ArchoStorage_WealthCount_Desc>Toggle whether the market value of items stored inside is counted toward colony wealth.</ArchoStorage_WealthCount_Desc>
+
+  <ArchoStorage_Refrigeration_Label>Refrigeration</ArchoStorage_Refrigeration_Label>
+  <ArchoStorage_Refrigeration_Desc>Toggle per-item cryo-stasis refrigeration. Consumes 1 W per stored item when active and stops rotting and melting. Suspends automatically if grid power is insufficient.</ArchoStorage_Refrigeration_Desc>
+
+  <ArchoStorage_ForbidOnRetrieve_Label>Forbid retrieved</ArchoStorage_ForbidOnRetrieve_Label>
+  <ArchoStorage_ForbidOnRetrieve_Desc>Toggle whether items retrieved via the search window are marked as forbidden when ejected.</ArchoStorage_ForbidOnRetrieve_Desc>
+
+  <!-- Inspect string -->
+  <ArchoStorage_InspectSummary>Stored items: {0} ({1} groups)</ArchoStorage_InspectSummary>
+  <ArchoStorage_InspectWealthOn>Colony wealth contribution: {0} (ON)</ArchoStorage_InspectWealthOn>
+  <ArchoStorage_InspectWealthOff>Colony wealth contribution: Excluded (OFF)</ArchoStorage_InspectWealthOff>
+  <ArchoStorage_InspectRefrigActive>Cryo-stasis: Active ({0} W)</ArchoStorage_InspectRefrigActive>
+  <ArchoStorage_InspectRefrigSuspended>Cryo-stasis: Suspended - insufficient power (needs {0} W)</ArchoStorage_InspectRefrigSuspended>
+  <ArchoStorage_InspectRefrigOff>Cryo-stasis: OFF (0 W)</ArchoStorage_InspectRefrigOff>
+
+  <!-- Search Window -->
+  <ArchoStorage_SearchWindow_Title>ArchoStorage Contents</ArchoStorage_SearchWindow_Title>
+  <ArchoStorage_SearchPlaceholder>Search by name, defName, material, or description...</ArchoStorage_SearchPlaceholder>
+  <ArchoStorage_ClearSearch>Clear</ArchoStorage_ClearSearch>
+  <ArchoStorage_CategoryAll>All categories</ArchoStorage_CategoryAll>
+  <ArchoStorage_CategoryLabel>Category: {0}</ArchoStorage_CategoryLabel>
+  <ArchoStorage_ItemCountFormat>x{0}</ArchoStorage_ItemCountFormat>
+  <ArchoStorage_ReservedSuffix> ({0} reserved)</ArchoStorage_ReservedSuffix>
+  <ArchoStorage_NoItemsFound>No matching items in storage.</ArchoStorage_NoItemsFound>
+  <ArchoStorage_SelectItemPrompt>Select an item from the list to view details and actions.</ArchoStorage_SelectItemPrompt>
+
+  <ArchoStorage_AttributesHeader>Attributes</ArchoStorage_AttributesHeader>
+  <ArchoStorage_AttrCategory>Category</ArchoStorage_AttrCategory>
+  <ArchoStorage_AttrStuff>Material</ArchoStorage_AttrStuff>
+  <ArchoStorage_AttrQuality>Quality</ArchoStorage_AttrQuality>
+  <ArchoStorage_AttrHitPoints>Hit points</ArchoStorage_AttrHitPoints>
+  <ArchoStorage_AttrMarketValue>Market value</ArchoStorage_AttrMarketValue>
+  <ArchoStorage_AttrMarketValueFormat>{0} each ({1} total)</ArchoStorage_AttrMarketValueFormat>
+  <ArchoStorage_AttrMass>Mass</ArchoStorage_AttrMass>
+  <ArchoStorage_AttrStackLimit>Stack limit</ArchoStorage_AttrStackLimit>
+  <ArchoStorage_AttrTainted>Tainted</ArchoStorage_AttrTainted>
+  <ArchoStorage_AttrBiocoded>Biocoded</ArchoStorage_AttrBiocoded>
+  <ArchoStorage_AttrRotState>Freshness</ArchoStorage_AttrRotState>
+  <ArchoStorage_AttrNutrition>Nutrition</ArchoStorage_AttrNutrition>
+  <ArchoStorage_AttrArmor>Armor (S/B/H)</ArchoStorage_AttrArmor>
+  <ArchoStorage_AttrYes>Yes</ArchoStorage_AttrYes>
+  <ArchoStorage_AttrNone>None</ArchoStorage_AttrNone>
+
+  <ArchoStorage_QuantityLabel>Quantity</ArchoStorage_QuantityLabel>
+  <ArchoStorage_QuantityNotice>Empty or 0 = retrieve 1 stack (max {0})</ArchoStorage_QuantityNotice>
+  <ArchoStorage_ButtonRetrieve>Retrieve</ArchoStorage_ButtonRetrieve>
+  <ArchoStorage_ButtonEquip>Equip</ArchoStorage_ButtonEquip>
+  <ArchoStorage_ButtonEquipSidearm>Equip as Sidearm</ArchoStorage_ButtonEquipSidearm>
+  <ArchoStorage_NoEligibleColonists>No eligible colonists available.</ArchoStorage_NoEligibleColonists>
+  <ArchoStorage_RetrievedMessage>Retrieved {0} x{1} from archostorage.</ArchoStorage_RetrievedMessage>
+  <ArchoStorage_EquipOrderedMessage>{0} ordered to equip {1}.</ArchoStorage_EquipOrderedMessage>
+  <ArchoStorage_SidearmOrderedMessage>{0} ordered to equip {1} as sidearm.</ArchoStorage_SidearmOrderedMessage>
+  <ArchoStorage_InfoButtonTooltip>Show details</ArchoStorage_InfoButtonTooltip>
+
+</LanguageData>

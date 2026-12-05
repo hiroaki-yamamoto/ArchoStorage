@@ -1,0 +1,559 @@
+using System;
+using System.Collections.Generic;
+using ArchoStorage.Core;
+using ArchoStorage.Domain;
+using HarmonyLib;
+using RimWorld;
+using Verse;
+using Verse.AI;
+
+namespace ArchoStorage.Patches
+{
+  /// <summary>
+  /// Harmony patches enabling multi-pawn concurrent hauling, virtual reservations,
+  /// item discovery via <see cref="GenClosest"/> and <see cref="WorkGiver_DoBill"/>,
+  /// and on-demand extraction at pickup time.
+  /// </summary>
+  [HarmonyPatch]
+  public static class StorageHaulAndSearchPatches
+  {
+    [ThreadStatic]
+    private static bool _inClosestSearch;
+
+    /// <summary>
+    /// Ensures <see cref="Building_Storage.SpaceRemainingFor"/> returns unlimited
+    /// space when invoked on a <see cref="Building_ArchoStorage"/>.
+    /// </summary>
+    [HarmonyPatch(typeof(Building_Storage), nameof(Building_Storage.SpaceRemainingFor))]
+    [HarmonyPrefix]
+    public static bool SpaceRemainingFor_Prefix(Building_Storage __instance, ref int __result)
+    {
+      if (__instance is Building_ArchoStorage)
+      {
+        __result = Building_ArchoStorage.SafeSpaceRemaining;
+        return false;
+      }
+
+      return true;
+    }
+
+    /// <summary>
+    /// Routes <see cref="Building_Storage.Accepts"/> checks to
+    /// <see cref="Building_ArchoStorage.Accepts"/>.
+    /// </summary>
+    [HarmonyPatch(typeof(Building_Storage), nameof(Building_Storage.Accepts))]
+    [HarmonyPrefix]
+    public static bool Accepts_Prefix(Building_Storage __instance, Thing t, ref bool __result)
+    {
+      if (__instance is Building_ArchoStorage storage)
+      {
+        __result = storage.Accepts(t);
+        return false;
+      }
+
+      return true;
+    }
+
+    /// <summary>
+    /// Allows multiple haulers to deliver items simultaneously to cells of an
+    /// <see cref="Building_ArchoStorage"/> without cell-occupancy blocks.
+    /// </summary>
+    [HarmonyPatch(typeof(StoreUtility), "NoStorageBlockersIn")]
+    [HarmonyPostfix]
+    public static void NoStorageBlockersIn_Postfix(
+      IntVec3 c,
+      Map map,
+      Thing thing,
+      ref bool __result)
+    {
+      if (__result || map == null || thing == null)
+      {
+        return;
+      }
+
+      SlotGroup? group = c.GetSlotGroup(map);
+      if (group?.parent is Building_ArchoStorage storage && storage.Accepts(thing))
+      {
+        __result = true;
+      }
+    }
+
+    /// <summary>
+    /// Allows multiple pawns to reserve cells on an <see cref="Building_ArchoStorage"/>
+    /// (for hauling in) or virtual slices of stored stacks (for retrieving/crafting).
+    /// </summary>
+    [HarmonyPatch(typeof(ReservationManager), nameof(ReservationManager.CanReserve))]
+    [HarmonyPrefix]
+    public static bool CanReserve_Prefix(
+      Map ___map,
+      Pawn claimant,
+      LocalTargetInfo target,
+      int stackCount,
+      ref bool __result)
+    {
+      if (target.HasThing && target.Thing.ParentHolder is Building_ArchoStorage storage)
+      {
+        if (!storage.Spawned || claimant == null || target.Thing.Destroyed)
+        {
+          __result = false;
+          return false;
+        }
+
+        long needed = stackCount > 0 ? stackCount : 1;
+        long available = GetAvailableCountForThing(storage, target.Thing);
+
+        __result = available >= needed;
+        return false;
+      }
+
+      if (!target.HasThing && target.Cell.IsValid && ___map != null)
+      {
+        SlotGroup? group = target.Cell.GetSlotGroup(___map);
+        if (group?.parent is Building_ArchoStorage)
+        {
+          __result = true;
+          return false;
+        }
+      }
+
+      return true;
+    }
+
+    /// <summary>
+    /// Reports unreserved stored stack count for <see cref="ReservationManager.CanReserveStack"/>
+    /// when targeting a virtual item inside <see cref="Building_ArchoStorage"/>.
+    /// </summary>
+    [HarmonyPatch(typeof(ReservationManager), nameof(ReservationManager.CanReserveStack))]
+    [HarmonyPrefix]
+    public static bool CanReserveStack_Prefix(
+      Pawn claimant,
+      LocalTargetInfo target,
+      ref int __result)
+    {
+      if (target.HasThing && target.Thing.ParentHolder is Building_ArchoStorage storage)
+      {
+        if (!storage.Spawned || claimant == null || target.Thing.Destroyed)
+        {
+          __result = 0;
+          return false;
+        }
+
+        long available = GetAvailableCountForThing(storage, target.Thing);
+        __result = available > int.MaxValue ? int.MaxValue : (int)available;
+        return false;
+      }
+
+      return true;
+    }
+
+    /// <summary>
+    /// Records virtual reservations for stored items and avoids single-pawn lockouts
+    /// on <see cref="Building_ArchoStorage"/> cells.
+    /// </summary>
+    [HarmonyPatch(typeof(ReservationManager), nameof(ReservationManager.Reserve))]
+    [HarmonyPrefix]
+    public static bool Reserve_Prefix(
+      Map ___map,
+      Pawn claimant,
+      Job job,
+      LocalTargetInfo target,
+      int stackCount,
+      ref bool __result)
+    {
+      if (target.HasThing && target.Thing.ParentHolder is Building_ArchoStorage storage)
+      {
+        if (!storage.Spawned || claimant == null || job == null || target.Thing.Destroyed)
+        {
+          __result = false;
+          return false;
+        }
+
+        long qty = ResolveReserveQuantity(job, target.Thing, stackCount);
+        ItemGroupKey key = ItemGroupKeyFactory.Create(target.Thing);
+        string pawnId = claimant.ThingID ?? claimant.GetUniqueLoadID();
+        __result = storage.Catalog.TryReserve(job.loadID, pawnId, key, qty);
+        return false;
+      }
+
+      if (!target.HasThing && target.Cell.IsValid && ___map != null)
+      {
+        SlotGroup? group = target.Cell.GetSlotGroup(___map);
+        if (group?.parent is Building_ArchoStorage)
+        {
+          __result = true;
+          return false;
+        }
+      }
+
+      return true;
+    }
+
+    /// <summary>
+    /// Releases virtual reservations when a reservation on a stored item is released.
+    /// </summary>
+    [HarmonyPatch(typeof(ReservationManager), nameof(ReservationManager.Release))]
+    [HarmonyPostfix]
+    public static void Release_Postfix(LocalTargetInfo target, Job job)
+    {
+      if (job != null && target.HasThing && target.Thing.ParentHolder is Building_ArchoStorage storage)
+      {
+        storage.Catalog.ReleaseReservation(job.loadID);
+      }
+    }
+
+    /// <summary>
+    /// Ensures any job ending or releasing its reservations also releases virtual
+    /// reservations held in any <see cref="Building_ArchoStorage"/> on the map.
+    /// </summary>
+    [HarmonyPatch(typeof(ReservationManager), nameof(ReservationManager.ReleaseClaimedBy))]
+    [HarmonyPostfix]
+    public static void ReleaseClaimedBy_Postfix(Map ___map, Job job)
+    {
+      if (job == null || ___map == null)
+      {
+        return;
+      }
+
+      MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.GetForMap(___map);
+      if (registry == null)
+      {
+        return;
+      }
+
+      List<Building_ArchoStorage> buildings = registry.GetSpawnedBuildings();
+      for (int i = 0; i < buildings.Count; i++)
+      {
+        buildings[i].Catalog.ReleaseReservation(job.loadID);
+      }
+    }
+
+    /// <summary>
+    /// Redirects <see cref="Toils_Goto.GotoThing"/> targeting an unspawned item inside
+    /// <see cref="Building_ArchoStorage"/> to walk to the spawned parent storage building.
+    /// </summary>
+    [HarmonyPatch(typeof(Toils_Goto), nameof(Toils_Goto.GotoThing), typeof(TargetIndex), typeof(PathEndMode), typeof(bool))]
+    [HarmonyPrefix]
+    public static void GotoThing_Prefix(ref bool canGotoSpawnedParent)
+    {
+      canGotoSpawnedParent = true;
+    }
+
+    /// <summary>
+    /// Extracts the reserved item stack on demand when a pawn arrives at
+    /// <see cref="Building_ArchoStorage"/> to start carrying it.
+    /// </summary>
+    [HarmonyPatch(typeof(Toils_Haul), nameof(Toils_Haul.StartCarryThing))]
+    [HarmonyPostfix]
+    public static void StartCarryThing_Postfix(TargetIndex haulableInd, ref Toil __result)
+    {
+      if (__result == null)
+      {
+        return;
+      }
+
+      Action? originalInit = __result.initAction;
+      Toil capturedToil = __result;
+
+      capturedToil.initAction = () =>
+      {
+        Pawn? actor = capturedToil.actor;
+        Job? curJob = actor?.CurJob;
+        Thing? extracted = null;
+        Building_ArchoStorage? extractedFrom = null;
+        IDisposable? suppressScope = null;
+
+        if (actor != null && curJob != null)
+        {
+          Thing? targetThing = curJob.GetTarget(haulableInd).Thing;
+          if (targetThing != null
+            && !targetThing.Destroyed
+            && !targetThing.Spawned
+            && targetThing.ParentHolder is Building_ArchoStorage storage
+            && storage.Spawned
+            && storage.Map != null)
+          {
+            int maxCarry = actor.carryTracker?.AvailableStackSpace(targetThing.def) ?? targetThing.def.stackLimit;
+            if (maxCarry <= 0)
+            {
+              storage.Catalog.ReleaseReservation(curJob.loadID);
+              actor.jobs?.EndCurrentJob(JobCondition.Incompletable, startNewJob: false);
+              return;
+            }
+
+            int requested = curJob.count > 0
+              ? Math.Min(curJob.count, Math.Min(maxCarry, targetThing.def.stackLimit))
+              : Math.Min(maxCarry, targetThing.def.stackLimit);
+            requested = Math.Max(1, requested);
+
+            extracted = storage.ExtractForPawnJob(targetThing, requested, curJob.loadID);
+            if (extracted == null)
+            {
+              actor.jobs?.EndCurrentJob(JobCondition.Incompletable, startNewJob: false);
+              return;
+            }
+
+            extractedFrom = storage;
+            // Suppress auto-ingest while the extracted stack is momentarily spawned
+            // on the storage tile so vanilla StartCarryThing can pick it up.
+            suppressScope = Building_ArchoStorage.SuppressAutoIngest(extracted);
+            GenSpawn.Spawn(extracted, storage.Position, storage.Map, WipeMode.Vanish);
+            curJob.SetTarget(haulableInd, extracted);
+          }
+        }
+
+        try
+        {
+          originalInit?.Invoke();
+        }
+        finally
+        {
+          suppressScope?.Dispose();
+          if (extracted != null
+            && extractedFrom != null
+            && !extractedFrom.Destroyed
+            && !extracted.Destroyed
+            && extracted.Spawned
+            && extracted.ParentHolder is not Pawn_CarryTracker)
+          {
+            extractedFrom.IngestThing(extracted);
+          }
+        }
+      };
+    }
+
+    /// <summary>
+    /// Allows <see cref="GenClosest.ClosestThingReachable"/> to discover matching
+    /// items inside spawned <see cref="Building_ArchoStorage"/> cores.
+    /// </summary>
+    [HarmonyPatch(typeof(GenClosest), nameof(GenClosest.ClosestThingReachable))]
+    [HarmonyPostfix]
+    public static void ClosestThingReachable_Postfix(
+      IntVec3 root,
+      Map map,
+      ThingRequest thingReq,
+      PathEndMode peMode,
+      TraverseParms traverseParams,
+      float maxDistance,
+      Predicate<Thing>? validator,
+      ref Thing? __result)
+    {
+      if (_inClosestSearch || map == null)
+      {
+        return;
+      }
+
+      MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.GetForMap(map);
+      if (registry == null)
+      {
+        return;
+      }
+
+      List<Building_ArchoStorage> buildings = registry.GetSpawnedBuildings();
+      if (buildings.Count == 0)
+      {
+        return;
+      }
+
+      _inClosestSearch = true;
+      try
+      {
+        float bestDistSq = __result != null
+          ? (__result.PositionHeld - root).LengthHorizontalSquared
+          : float.MaxValue;
+        float maxDistSq = maxDistance >= 9999f ? float.MaxValue : maxDistance * maxDistance;
+
+        for (int i = 0; i < buildings.Count; i++)
+        {
+          Building_ArchoStorage storage = buildings[i];
+          float distSq = (storage.Position - root).LengthHorizontalSquared;
+          if (distSq > maxDistSq || distSq >= bestDistSq)
+          {
+            continue;
+          }
+
+          if (!map.reachability.CanReach(root, storage, peMode, traverseParams))
+          {
+            continue;
+          }
+
+          Thing? match = FindBestMatchingInBuilding(storage, thingReq, validator);
+          if (match != null)
+          {
+            bestDistSq = distSq;
+            __result = match;
+          }
+        }
+      }
+      finally
+      {
+        _inClosestSearch = false;
+      }
+    }
+
+    /// <summary>
+    /// Allows <see cref="WorkGiver_DoBill.TryFindBestIngredientsHelper"/> to fall back
+    /// to ingredients stored inside reachable <see cref="Building_ArchoStorage"/> cores
+    /// when floor/shelf supplies alone do not satisfy the bill.
+    /// </summary>
+    [HarmonyPatch(typeof(WorkGiver_DoBill), "TryFindBestIngredientsHelper")]
+    [HarmonyPostfix]
+    public static void TryFindBestIngredientsHelper_Postfix(
+      Predicate<Thing> thingValidator,
+      Predicate<List<Thing>> foundAllIngredientsAndChoose,
+      List<IngredientCount> ingredients,
+      Pawn pawn,
+      Thing billGiver,
+      float searchRadius,
+      ref bool __result)
+    {
+      if (__result || pawn?.Map == null || billGiver == null || ingredients == null)
+      {
+        return;
+      }
+
+      MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.GetForMap(pawn.Map);
+      if (registry == null)
+      {
+        return;
+      }
+
+      List<Building_ArchoStorage> buildings = registry.GetSpawnedBuildings();
+      if (buildings.Count == 0)
+      {
+        return;
+      }
+
+      var candidateList = new List<Thing>();
+      float maxDistSq = searchRadius >= 9999f ? float.MaxValue : searchRadius * searchRadius;
+
+      for (int i = 0; i < buildings.Count; i++)
+      {
+        Building_ArchoStorage storage = buildings[i];
+        if ((storage.Position - billGiver.Position).LengthHorizontalSquared > maxDistSq)
+        {
+          continue;
+        }
+
+        if (!pawn.CanReach(storage, PathEndMode.Touch, Danger.Some))
+        {
+          continue;
+        }
+
+        IReadOnlyList<StorageBucketSnapshot<Thing>> snapshots = storage.Catalog.GetSnapshots();
+        for (int j = 0; j < snapshots.Count; j++)
+        {
+          if (snapshots[j].AvailableCount <= 0)
+          {
+            continue;
+          }
+
+          Thing rep = snapshots[j].Representative;
+          if (thingValidator == null || thingValidator(rep))
+          {
+            candidateList.Add(rep);
+          }
+        }
+      }
+
+      if (candidateList.Count > 0 && foundAllIngredientsAndChoose != null)
+      {
+        __result = foundAllIngredientsAndChoose(candidateList);
+      }
+    }
+
+    private static Thing? FindBestMatchingInBuilding(
+      Building_ArchoStorage storage,
+      ThingRequest thingReq,
+      Predicate<Thing>? validator)
+    {
+      if (thingReq.singleDef != null)
+      {
+        IReadOnlyList<StorageBucketSnapshot<Thing>> snaps = storage.Catalog.GetSnapshotsByDef(thingReq.singleDef.defName);
+        for (int i = 0; i < snaps.Count; i++)
+        {
+          if (snaps[i].AvailableCount <= 0)
+          {
+            continue;
+          }
+
+          Thing rep = snaps[i].Representative;
+          if (validator == null || validator(rep))
+          {
+            return rep;
+          }
+        }
+
+        return null;
+      }
+
+      IReadOnlyList<StorageBucketSnapshot<Thing>> all = storage.Catalog.GetSnapshots();
+      for (int i = 0; i < all.Count; i++)
+      {
+        if (all[i].AvailableCount <= 0)
+        {
+          continue;
+        }
+
+        Thing rep = all[i].Representative;
+        if (thingReq.Accepts(rep) && (validator == null || validator(rep)))
+        {
+          return rep;
+        }
+      }
+
+      return null;
+    }
+
+    private static long GetAvailableCountForThing(Building_ArchoStorage storage, Thing thing)
+    {
+      ItemGroupKey key = ItemGroupKeyFactory.Create(thing);
+      IReadOnlyList<StorageBucketSnapshot<Thing>> snaps = storage.Catalog.GetSnapshotsByDef(key.DefName);
+      for (int i = 0; i < snaps.Count; i++)
+      {
+        if (snaps[i].Key.Equals(key))
+        {
+          return snaps[i].AvailableCount;
+        }
+      }
+
+      return 0;
+    }
+
+    private static long ResolveReserveQuantity(Job job, Thing targetThing, int stackCount)
+    {
+      if (stackCount > 0)
+      {
+        return stackCount;
+      }
+
+      if (job.count > 0)
+      {
+        return Math.Max(1L, Math.Min(job.count, targetThing.stackCount));
+      }
+
+      int queuedCount = FindQueuedCount(job.targetQueueB, job.countQueue, targetThing)
+        ?? FindQueuedCount(job.targetQueueA, job.countQueue, targetThing)
+        ?? 1;
+      return Math.Max(1L, Math.Min(queuedCount, targetThing.stackCount));
+    }
+
+    private static int? FindQueuedCount(List<LocalTargetInfo>? queue, List<int>? countQueue, Thing targetThing)
+    {
+      if (queue == null || countQueue == null)
+      {
+        return null;
+      }
+
+      int limit = Math.Min(queue.Count, countQueue.Count);
+      for (int i = 0; i < limit; i++)
+      {
+        if (queue[i].Thing == targetThing && countQueue[i] > 0)
+        {
+          return countQueue[i];
+        }
+      }
+
+      return null;
+    }
+  }
+}

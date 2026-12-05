@@ -1,3 +1,4 @@
 <Solution>
   <Project Path="ArchoStorage/ArchoStorage.csproj" />
+  <Project Path="ArchoStorage.Tests/ArchoStorage.Tests.csproj" />
 </Solution>

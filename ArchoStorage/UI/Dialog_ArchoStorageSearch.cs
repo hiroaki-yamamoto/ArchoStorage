@@ -1,0 +1,655 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using ArchoStorage.Core;
+using ArchoStorage.Domain;
+using ArchoStorage.Integration;
+using RimWorld;
+using UnityEngine;
+using Verse;
+using Verse.AI;
+
+namespace ArchoStorage.UI
+{
+  /// <summary>
+  /// Modal/resizable RimWorld search window for inspecting, filtering, retrieving,
+  /// and equipping items stored inside one or more selected <see cref="Building_ArchoStorage"/> cores.
+  /// Uses virtualized row rendering so 50,000+ stored items or thousands of groups draw smoothly.
+  /// </summary>
+  public sealed class Dialog_ArchoStorageSearch : Window
+  {
+    private sealed class StoredEntry
+    {
+      public StoredEntry(Building_ArchoStorage owner, StorageBucketSnapshot<Thing> snapshot)
+      {
+        Owner = owner;
+        Snapshot = snapshot;
+        Thing rep = snapshot.Representative;
+        DisplayLabel = rep.LabelNoCount;
+        SearchCorpus = string.Concat(
+          DisplayLabel, " ",
+          rep.def.defName, " ",
+          rep.Stuff?.label ?? string.Empty, " ",
+          rep.DescriptionFlavor ?? string.Empty);
+        Categories = rep.def.thingCategories ?? new List<ThingCategoryDef>();
+      }
+
+      public Building_ArchoStorage Owner { get; }
+      public StorageBucketSnapshot<Thing> Snapshot { get; }
+      public string DisplayLabel { get; }
+      public string SearchCorpus { get; }
+      public List<ThingCategoryDef> Categories { get; }
+    }
+
+    private const float RowHeight = 32f;
+    private const float HeaderHeight = 42f;
+    private const float FooterHeight = 14f;
+
+    private readonly List<Building_ArchoStorage> _buildings;
+    private readonly List<StoredEntry> _allEntries = new();
+    private readonly List<StoredEntry> _filteredEntries = new();
+    private readonly List<ThingCategoryDef> _availableCategories = new();
+
+    private string _searchKeyword = string.Empty;
+    private ThingCategoryDef? _selectedCategory;
+    private StoredEntry? _selectedEntry;
+    private string _quantityInput = string.Empty;
+
+    private Vector2 _listScrollPos;
+    private Vector2 _descScrollPos;
+    private Vector2 _attrScrollPos;
+    private int _lastRefreshTick = -1;
+
+    /// <summary>
+    /// Initializes a new <see cref="Dialog_ArchoStorageSearch"/> inspecting <paramref name="buildings"/>.
+    /// </summary>
+    public Dialog_ArchoStorageSearch(List<Building_ArchoStorage> buildings)
+    {
+      _buildings = buildings ?? throw new ArgumentNullException(nameof(buildings));
+      doCloseX = true;
+      doCloseButton = false;
+      resizeable = true;
+      draggable = true;
+      absorbInputAroundWindow = false;
+      closeOnClickedOutside = false;
+      forcePause = false;
+      optionalTitle = "ArchoStorage_SearchWindow_Title".Translate();
+
+      RebuildEntries();
+    }
+
+    /// <inheritdoc />
+    public override Vector2 InitialSize => new(880f, 640f);
+
+    /// <inheritdoc />
+    public override void DoWindowContents(Rect inRect)
+    {
+      int currentTick = Find.TickManager?.TicksGame ?? 0;
+      if (_lastRefreshTick != currentTick && currentTick % 30 == 0)
+      {
+        RebuildEntries();
+      }
+      _lastRefreshTick = currentTick;
+
+      // Top search & category filter bar
+      Rect searchBarRect = new(inRect.x, inRect.y, inRect.width, HeaderHeight);
+      DrawSearchAndFilterBar(searchBarRect);
+
+      float bodyY = searchBarRect.yMax + 8f;
+      float bodyHeight = inRect.height - bodyY - FooterHeight;
+      float leftWidth = Mathf.Floor(inRect.width * 0.46f);
+      float rightX = inRect.x + leftWidth + 12f;
+      float rightWidth = inRect.xMax - rightX;
+
+      Rect listPanelRect = new(inRect.x, bodyY, leftWidth, bodyHeight);
+      Rect detailPanelRect = new(rightX, bodyY, rightWidth, bodyHeight);
+
+      DrawItemList(listPanelRect);
+      DrawDetailPane(detailPanelRect);
+    }
+
+    private void DrawSearchAndFilterBar(Rect rect)
+    {
+      float clearBtnWidth = 64f;
+      float categoryWidth = 220f;
+      float gap = 8f;
+      float keywordWidth = rect.width - categoryWidth - clearBtnWidth - (gap * 2f);
+
+      Rect keywordRect = new(rect.x, rect.y + 4f, keywordWidth, 32f);
+      string nextKeyword = Widgets.TextField(keywordRect, _searchKeyword);
+      if (!string.Equals(nextKeyword, _searchKeyword, StringComparison.Ordinal))
+      {
+        _searchKeyword = nextKeyword;
+        ApplyFilter();
+      }
+
+      if (string.IsNullOrEmpty(_searchKeyword))
+      {
+        Color prevColor = GUI.color;
+        GUI.color = Color.gray;
+        Text.Anchor = TextAnchor.MiddleLeft;
+        Widgets.Label(keywordRect.ContractedBy(6f, 0f), "ArchoStorage_SearchPlaceholder".Translate());
+        Text.Anchor = TextAnchor.UpperLeft;
+        GUI.color = prevColor;
+      }
+
+      Rect clearRect = new(keywordRect.xMax + gap, rect.y + 4f, clearBtnWidth, 32f);
+      if (Widgets.ButtonText(clearRect, "ArchoStorage_ClearSearch".Translate()))
+      {
+        _searchKeyword = string.Empty;
+        ApplyFilter();
+      }
+
+      Rect catRect = new(clearRect.xMax + gap, rect.y + 4f, categoryWidth, 32f);
+      string catLabel = _selectedCategory == null
+        ? "ArchoStorage_CategoryAll".Translate().ToString()
+        : "ArchoStorage_CategoryLabel".Translate(_selectedCategory.LabelCap);
+      if (Widgets.ButtonText(catRect, catLabel))
+      {
+        OpenCategoryMenu();
+      }
+    }
+
+    private void OpenCategoryMenu()
+    {
+      var options = new List<FloatMenuOption>
+      {
+        new("ArchoStorage_CategoryAll".Translate(), () =>
+        {
+          _selectedCategory = null;
+          ApplyFilter();
+        })
+      };
+
+      for (int i = 0; i < _availableCategories.Count; i++)
+      {
+        ThingCategoryDef cat = _availableCategories[i];
+        options.Add(new FloatMenuOption(cat.LabelCap, () =>
+        {
+          _selectedCategory = cat;
+          ApplyFilter();
+        }));
+      }
+
+      Find.WindowStack.Add(new FloatMenu(options));
+    }
+
+    private void DrawItemList(Rect rect)
+    {
+      Widgets.DrawMenuSection(rect);
+      Rect inner = rect.ContractedBy(4f);
+
+      if (_filteredEntries.Count == 0)
+      {
+        Text.Anchor = TextAnchor.MiddleCenter;
+        GUI.color = Color.gray;
+        Widgets.Label(inner, "ArchoStorage_NoItemsFound".Translate());
+        GUI.color = Color.white;
+        Text.Anchor = TextAnchor.UpperLeft;
+        return;
+      }
+
+      Rect viewRect = new(0f, 0f, inner.width - 16f, _filteredEntries.Count * RowHeight);
+      Widgets.BeginScrollView(inner, ref _listScrollPos, viewRect);
+
+      int firstVisible = Mathf.Max(0, Mathf.FloorToInt(_listScrollPos.y / RowHeight));
+      int lastVisible = Mathf.Min(
+        _filteredEntries.Count - 1,
+        Mathf.CeilToInt((_listScrollPos.y + inner.height) / RowHeight));
+
+      for (int i = firstVisible; i <= lastVisible; i++)
+      {
+        StoredEntry entry = _filteredEntries[i];
+        Rect rowRect = new(0f, i * RowHeight, viewRect.width, RowHeight);
+
+        if (i % 2 == 1)
+        {
+          Widgets.DrawAltRect(rowRect);
+        }
+
+        if (_selectedEntry != null && ReferenceEquals(_selectedEntry.Snapshot.Representative, entry.Snapshot.Representative))
+        {
+          Widgets.DrawHighlightSelected(rowRect);
+        }
+        else if (Mouse.IsOver(rowRect))
+        {
+          Widgets.DrawHighlight(rowRect);
+        }
+
+        Rect iconRect = new(rowRect.x + 4f, rowRect.y + 4f, 24f, 24f);
+        Widgets.ThingIcon(iconRect, entry.Snapshot.Representative);
+
+        string qtyText = "ArchoStorage_ItemCountFormat".Translate(entry.Snapshot.AvailableCount.ToString("N0"));
+        if (entry.Snapshot.ReservedCount > 0)
+        {
+          qtyText += "ArchoStorage_ReservedSuffix".Translate(entry.Snapshot.ReservedCount.ToString("N0"));
+        }
+
+        float qtyWidth = Mathf.Min(140f, Text.CalcSize(qtyText).x + 12f);
+        Rect qtyRect = new(rowRect.xMax - qtyWidth - 6f, rowRect.y, qtyWidth, rowRect.height);
+        Rect labelRect = new(iconRect.xMax + 6f, rowRect.y, qtyRect.x - iconRect.xMax - 10f, rowRect.height);
+
+        Text.Anchor = TextAnchor.MiddleLeft;
+        Widgets.LabelEllipses(labelRect, entry.DisplayLabel);
+        Text.Anchor = TextAnchor.MiddleRight;
+        Widgets.Label(qtyRect, qtyText);
+        Text.Anchor = TextAnchor.UpperLeft;
+
+        if (Widgets.ButtonInvisible(rowRect))
+        {
+          _selectedEntry = entry;
+        }
+      }
+
+      Widgets.EndScrollView();
+    }
+
+    private void DrawDetailPane(Rect rect)
+    {
+      Widgets.DrawMenuSection(rect);
+      Rect inner = rect.ContractedBy(10f);
+
+      if (_selectedEntry == null)
+      {
+        Text.Anchor = TextAnchor.MiddleCenter;
+        GUI.color = Color.gray;
+        Widgets.Label(inner, "ArchoStorage_SelectItemPrompt".Translate());
+        GUI.color = Color.white;
+        Text.Anchor = TextAnchor.UpperLeft;
+        return;
+      }
+
+      Thing rep = _selectedEntry.Snapshot.Representative;
+
+      // Header with Icon, Label, and "i" InfoCardButton
+      Rect headerRect = new(inner.x, inner.y, inner.width, 36f);
+      Rect iconRect = new(headerRect.x, headerRect.y + 2f, 32f, 32f);
+      Widgets.ThingIcon(iconRect, rep);
+
+      Rect infoBtnRect = new(headerRect.xMax - 28f, headerRect.y + 4f, 24f, 24f);
+      Widgets.InfoCardButton(infoBtnRect.x, infoBtnRect.y, rep);
+      TooltipHandler.TipRegion(infoBtnRect, "ArchoStorage_InfoButtonTooltip".Translate());
+
+      Rect titleRect = new(iconRect.xMax + 8f, headerRect.y, infoBtnRect.x - iconRect.xMax - 12f, headerRect.height);
+      Text.Font = GameFont.Medium;
+      Text.Anchor = TextAnchor.MiddleLeft;
+      Widgets.LabelEllipses(titleRect, rep.LabelCapNoCount);
+      Text.Font = GameFont.Small;
+      Text.Anchor = TextAnchor.UpperLeft;
+
+      float curY = headerRect.yMax + 8f;
+
+      // Description area
+      float descHeight = 110f;
+      Rect descBox = new(inner.x, curY, inner.width, descHeight);
+      Widgets.DrawBoxSolid(descBox, new Color(0.12f, 0.12f, 0.14f, 0.6f));
+      string desc = rep.DescriptionFlavor ?? string.Empty;
+      Widgets.LabelScrollable(descBox.ContractedBy(6f), desc, ref _descScrollPos);
+      curY = descBox.yMax + 10f;
+
+      // Bottom action controls reserve fixed height
+      float controlsHeight = 104f;
+      float attrHeight = Mathf.Max(80f, inner.yMax - curY - controlsHeight - 10f);
+      Rect attrBox = new(inner.x, curY, inner.width, attrHeight);
+      DrawAttributeSummary(attrBox, _selectedEntry);
+
+      Rect controlsRect = new(inner.x, inner.yMax - controlsHeight, inner.width, controlsHeight);
+      DrawActionControls(controlsRect, _selectedEntry);
+    }
+
+    private void DrawAttributeSummary(Rect rect, StoredEntry entry)
+    {
+      Thing rep = entry.Snapshot.Representative;
+      var rows = BuildAttributeRows(entry.Snapshot, rep);
+
+      Widgets.DrawLineHorizontal(rect.x, rect.y, rect.width);
+      Rect headerRect = new(rect.x, rect.y + 4f, rect.width, 24f);
+      Text.Font = GameFont.Small;
+      GUI.color = new Color(0.85f, 0.85f, 0.9f);
+      Widgets.Label(headerRect, "ArchoStorage_AttributesHeader".Translate());
+      GUI.color = Color.white;
+
+      Rect scrollOut = new(rect.x, headerRect.yMax + 2f, rect.width, rect.height - 28f);
+      float lineH = 22f;
+      Rect viewRect = new(0f, 0f, scrollOut.width - 16f, rows.Count * lineH);
+      Widgets.BeginScrollView(scrollOut, ref _attrScrollPos, viewRect);
+
+      for (int i = 0; i < rows.Count; i++)
+      {
+        Rect r = new(0f, i * lineH, viewRect.width, lineH);
+        if (i % 2 == 1)
+        {
+          Widgets.DrawAltRect(r);
+        }
+
+        Rect kRect = new(r.x + 4f, r.y, viewRect.width * 0.42f, lineH);
+        Rect vRect = new(kRect.xMax + 4f, r.y, viewRect.width - kRect.width - 12f, lineH);
+        GUI.color = new Color(0.75f, 0.78f, 0.82f);
+        Widgets.Label(kRect, rows[i].Key);
+        GUI.color = Color.white;
+        Text.Anchor = TextAnchor.UpperRight;
+        Widgets.Label(vRect, rows[i].Value);
+        Text.Anchor = TextAnchor.UpperLeft;
+      }
+
+      Widgets.EndScrollView();
+    }
+
+    private void DrawActionControls(Rect rect, StoredEntry entry)
+    {
+      Thing rep = entry.Snapshot.Representative;
+      long available = entry.Snapshot.AvailableCount;
+      int stackLimit = Mathf.Max(1, rep.def.stackLimit);
+      long maxOneStack = Math.Min(stackLimit, available);
+
+      // Quantity row
+      Rect qtyLabelRect = new(rect.x, rect.y, 78f, 30f);
+      Text.Anchor = TextAnchor.MiddleLeft;
+      Widgets.Label(qtyLabelRect, "ArchoStorage_QuantityLabel".Translate());
+      Text.Anchor = TextAnchor.UpperLeft;
+
+      Rect qtyFieldRect = new(qtyLabelRect.xMax + 6f, rect.y, 90f, 30f);
+      if (stackLimit > 1)
+      {
+        string raw = Widgets.TextField(qtyFieldRect, _quantityInput);
+        _quantityInput = QuantityResolver.SanitizeNumericInput(raw);
+      }
+      else
+      {
+        GUI.enabled = false;
+        Widgets.TextField(qtyFieldRect, "1");
+        GUI.enabled = true;
+      }
+
+      Rect noticeRect = new(qtyFieldRect.xMax + 10f, rect.y, rect.xMax - qtyFieldRect.xMax - 10f, 30f);
+      Text.Font = GameFont.Tiny;
+      Text.Anchor = TextAnchor.MiddleLeft;
+      GUI.color = new Color(0.8f, 0.85f, 0.9f);
+      Widgets.Label(noticeRect, "ArchoStorage_QuantityNotice".Translate(maxOneStack.ToString("N0")));
+      GUI.color = Color.white;
+      Text.Font = GameFont.Small;
+      Text.Anchor = TextAnchor.UpperLeft;
+
+      // Buttons row
+      float btnY = rect.y + 42f;
+      float btnH = 38f;
+      float gap = 8f;
+      float btnW = (rect.width - (gap * 2f)) / 3f;
+
+      Rect retrieveRect = new(rect.x, btnY, btnW, btnH);
+      Rect equipRect = new(retrieveRect.xMax + gap, btnY, btnW, btnH);
+      Rect sidearmRect = new(equipRect.xMax + gap, btnY, btnW, btnH);
+
+      bool canRetrieve = available > 0;
+      bool canEquip = canRetrieve && IsEquippableItem(rep);
+      bool canSidearm = canRetrieve && ReflectionSidearmBridge.Instance.IsValidSidearmItem(rep);
+
+      GUI.enabled = canRetrieve;
+      if (Widgets.ButtonText(retrieveRect, "ArchoStorage_ButtonRetrieve".Translate()))
+      {
+        long qty = QuantityResolver.ResolveRetrieveQuantity(_quantityInput, stackLimit, available);
+        if (qty > 0)
+        {
+          long retrieved = entry.Owner.RetrieveAndSpawn(entry.Snapshot.Key, qty);
+          if (retrieved > 0)
+          {
+            Messages.Message(
+              "ArchoStorage_RetrievedMessage".Translate(rep.LabelNoCount, retrieved.ToString("N0")),
+              entry.Owner,
+              MessageTypeDefOf.TaskCompletion,
+              historical: false);
+          }
+
+          RebuildEntries();
+        }
+      }
+
+      GUI.enabled = canEquip;
+      if (Widgets.ButtonText(equipRect, "ArchoStorage_ButtonEquip".Translate()))
+      {
+        OpenColonistEquipMenu(entry, asSidearm: false);
+      }
+
+      GUI.enabled = canSidearm;
+      if (Widgets.ButtonText(sidearmRect, "ArchoStorage_ButtonEquipSidearm".Translate()))
+      {
+        OpenColonistEquipMenu(entry, asSidearm: true);
+      }
+
+      GUI.enabled = true;
+    }
+
+    private void OpenColonistEquipMenu(StoredEntry entry, bool asSidearm)
+    {
+      Map? map = entry.Owner.Map;
+      Thing rep = entry.Snapshot.Representative;
+      var options = new List<FloatMenuOption>();
+
+      if (map?.mapPawns != null)
+      {
+        foreach (Pawn pawn in map.mapPawns.FreeColonistsSpawned)
+        {
+          if (!IsPawnEligible(pawn, rep, asSidearm))
+          {
+            continue;
+          }
+
+          Pawn localPawn = pawn;
+          options.Add(new FloatMenuOption(localPawn.LabelShortCap, () =>
+          {
+            OrderPawnEquip(localPawn, entry, asSidearm);
+          }));
+        }
+      }
+
+      if (options.Count == 0)
+      {
+        options.Add(new FloatMenuOption("ArchoStorage_NoEligibleColonists".Translate(), null));
+      }
+
+      Find.WindowStack.Add(new FloatMenu(options));
+    }
+
+    private void OrderPawnEquip(Pawn pawn, StoredEntry entry, bool asSidearm)
+    {
+      JobDef? jobDef = DefDatabase<JobDef>.GetNamedSilentFail(
+        asSidearm ? "ArchoStorage_EquipSidearmFromStorage" : "ArchoStorage_EquipFromStorage");
+      if (jobDef == null)
+      {
+        return;
+      }
+
+      Job job = JobMaker.MakeJob(jobDef, entry.Owner, entry.Snapshot.Representative);
+      if (pawn.jobs != null && pawn.jobs.TryTakeOrderedJob(job, JobTag.Misc))
+      {
+        string msgKey = asSidearm ? "ArchoStorage_SidearmOrderedMessage" : "ArchoStorage_EquipOrderedMessage";
+        Messages.Message(
+          msgKey.Translate(pawn.LabelShortCap, entry.Snapshot.Representative.LabelNoCount),
+          pawn,
+          MessageTypeDefOf.TaskCompletion,
+          historical: false);
+        RebuildEntries();
+      }
+    }
+
+    private static bool IsEquippableItem(Thing item)
+    {
+      return item.def.IsApparel || item.def.IsWeapon || item.TryGetComp<CompEquippable>() != null;
+    }
+
+    private static bool IsPawnEligible(Pawn pawn, Thing item, bool asSidearm)
+    {
+      if (pawn == null || pawn.Dead || pawn.Downed || !pawn.IsColonistPlayerControlled)
+      {
+        return false;
+      }
+
+      if (asSidearm)
+      {
+        return ReflectionSidearmBridge.Instance.CanPawnEquipSidearm(pawn, item);
+      }
+
+      if (item.def.IsApparel)
+      {
+        return pawn.apparel != null && ApparelUtility.HasPartsToWear(pawn, item.def);
+      }
+
+      if (item.def.IsWeapon && pawn.WorkTagIsDisabled(WorkTags.Violent))
+      {
+        return false;
+      }
+
+      if (CompBiocodable.IsBiocoded(item) && !CompBiocodable.IsBiocodedFor(item, pawn))
+      {
+        return false;
+      }
+
+      return pawn.equipment != null;
+    }
+
+    private static List<KeyValuePair<string, string>> BuildAttributeRows(
+      StorageBucketSnapshot<Thing> snap,
+      Thing rep)
+    {
+      var rows = new List<KeyValuePair<string, string>>();
+
+      string category = rep.def.FirstThingCategory?.LabelCap.ToString() ?? "ArchoStorage_AttrNone".Translate().ToString();
+      rows.Add(new("ArchoStorage_AttrCategory".Translate(), category));
+
+      if (rep.Stuff != null)
+      {
+        rows.Add(new("ArchoStorage_AttrStuff".Translate(), rep.Stuff.LabelCap));
+      }
+
+      if (rep.TryGetQuality(out QualityCategory qc))
+      {
+        rows.Add(new("ArchoStorage_AttrQuality".Translate(), qc.GetLabel()));
+      }
+
+      if (rep.def.useHitPoints)
+      {
+        rows.Add(new("ArchoStorage_AttrHitPoints".Translate(), $"{rep.HitPoints} / {rep.MaxHitPoints}"));
+      }
+
+      rows.Add(new(
+        "ArchoStorage_AttrMarketValue".Translate(),
+        "ArchoStorage_AttrMarketValueFormat".Translate(
+          ((float)snap.UnitMarketValue).ToStringMoney(),
+          ((float)snap.TotalMarketValue).ToStringMoney())));
+
+      rows.Add(new("ArchoStorage_AttrMass".Translate(), $"{rep.GetStatValue(StatDefOf.Mass):0.##} kg"));
+      rows.Add(new("ArchoStorage_AttrStackLimit".Translate(), snap.StackLimit.ToString("N0")));
+
+      if (rep is Apparel ap && ap.WornByCorpse)
+      {
+        rows.Add(new("ArchoStorage_AttrTainted".Translate(), "ArchoStorage_AttrYes".Translate()));
+      }
+
+      CompBiocodable? bio = rep.TryGetComp<CompBiocodable>();
+      if (bio != null && bio.Biocoded)
+      {
+        rows.Add(new("ArchoStorage_AttrBiocoded".Translate(), bio.CodedPawnLabel ?? "ArchoStorage_AttrYes".Translate().ToString()));
+      }
+
+      CompRottable? rot = rep.TryGetComp<CompRottable>();
+      if (rot != null)
+      {
+        rows.Add(new("ArchoStorage_AttrRotState".Translate(), $"{rot.Stage} ({rot.RotProgressPct:P0})"));
+      }
+
+      if (rep.def.IsIngestible)
+      {
+        float nutrition = rep.GetStatValue(StatDefOf.Nutrition);
+        if (nutrition > 0f)
+        {
+          rows.Add(new("ArchoStorage_AttrNutrition".Translate(), nutrition.ToString("0.##")));
+        }
+      }
+
+      if (rep.def.IsApparel)
+      {
+        float sharp = rep.GetStatValue(StatDefOf.ArmorRating_Sharp);
+        float blunt = rep.GetStatValue(StatDefOf.ArmorRating_Blunt);
+        float heat = rep.GetStatValue(StatDefOf.ArmorRating_Heat);
+        rows.Add(new("ArchoStorage_AttrArmor".Translate(), $"{sharp:P0} / {blunt:P0} / {heat:P0}"));
+      }
+
+      return rows;
+    }
+
+    private void RebuildEntries()
+    {
+      ItemGroupKey? prevKey = _selectedEntry?.Snapshot.Key;
+      Building_ArchoStorage? prevOwner = _selectedEntry?.Owner;
+
+      _allEntries.Clear();
+      var catSet = new HashSet<ThingCategoryDef>();
+
+      for (int i = 0; i < _buildings.Count; i++)
+      {
+        Building_ArchoStorage b = _buildings[i];
+        if (b == null || b.Destroyed || !b.Spawned)
+        {
+          continue;
+        }
+
+        IReadOnlyList<StorageBucketSnapshot<Thing>> snapshots = b.Catalog.GetSnapshots();
+        for (int j = 0; j < snapshots.Count; j++)
+        {
+          var entry = new StoredEntry(b, snapshots[j]);
+          _allEntries.Add(entry);
+          for (int c = 0; c < entry.Categories.Count; c++)
+          {
+            catSet.Add(entry.Categories[c]);
+          }
+        }
+      }
+
+      _allEntries.Sort((a, b) => string.Compare(a.DisplayLabel, b.DisplayLabel, StringComparison.OrdinalIgnoreCase));
+
+      _availableCategories.Clear();
+      _availableCategories.AddRange(catSet.OrderBy(c => c.label, StringComparer.OrdinalIgnoreCase));
+
+      if (_selectedCategory != null && !catSet.Contains(_selectedCategory))
+      {
+        _selectedCategory = null;
+      }
+
+      ApplyFilter(prevOwner, prevKey);
+    }
+
+    private void ApplyFilter(Building_ArchoStorage? preferredOwner = null, ItemGroupKey? preferredKey = null)
+    {
+      _filteredEntries.Clear();
+      string kw = _searchKeyword.Trim();
+      bool hasKw = kw.Length > 0;
+
+      for (int i = 0; i < _allEntries.Count; i++)
+      {
+        StoredEntry entry = _allEntries[i];
+        if (_selectedCategory != null && !entry.Categories.Contains(_selectedCategory))
+        {
+          continue;
+        }
+
+        if (hasKw && entry.SearchCorpus.IndexOf(kw, StringComparison.OrdinalIgnoreCase) < 0)
+        {
+          continue;
+        }
+
+        _filteredEntries.Add(entry);
+      }
+
+      if (preferredKey.HasValue && preferredOwner != null)
+      {
+        _selectedEntry = _filteredEntries.FirstOrDefault(e =>
+          e.Owner == preferredOwner && e.Snapshot.Key.Equals(preferredKey.Value));
+      }
+      else if (_selectedEntry != null)
+      {
+        _selectedEntry = _filteredEntries.FirstOrDefault(e =>
+          e.Owner == _selectedEntry.Owner && e.Snapshot.Key.Equals(_selectedEntry.Snapshot.Key));
+      }
+    }
+  }
+}
