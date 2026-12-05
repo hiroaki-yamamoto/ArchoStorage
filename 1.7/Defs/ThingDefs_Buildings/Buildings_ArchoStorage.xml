@@ -4,7 +4,7 @@
   <ThingDef ParentName="BuildingBase">
     <defName>ArchoStorage_Core</defName>
     <label>archostorage core</label>
-    <description>An archonexus-inspired containment monolith that folds stored items into a hidden non-Euclidean pocket with no capacity limit. Consumes no power for containment itself, but can optionally engage per-item cryo-stasis refrigeration (1 W per stored item) to halt rotting and melting, and allows toggling whether stored value counts toward colony wealth.</description>
+    <description>An archonexus-inspired containment monolith that folds stored items into a hidden non-Euclidean pocket with no capacity limit. Consumes no power for containment itself, but can optionally engage cryo-stasis refrigeration (fixed 1,200 W) to halt rotting and melting, and allows toggling whether stored value counts toward colony wealth.</description>
     <thingClass>ArchoStorage.Core.Building_ArchoStorage</thingClass>
     <category>Building</category>
     <tickerType>Normal</tickerType>
@@ -63,8 +63,10 @@
           </categories>
           <disallowedCategories>
             <li>Plants</li>
-            <li>Buildings</li>
           </disallowedCategories>
+          <disallowedThingDefs>
+            <li>ArchoStorage_Core</li>
+          </disallowedThingDefs>
         </filter>
       </fixedStorageSettings>
       <defaultStorageSettings>
@@ -75,6 +77,7 @@
             <li>Manufactured</li>
             <li>ResourcesRaw</li>
             <li>Items</li>
+            <li>Buildings</li>
             <li>Weapons</li>
             <li>Apparel</li>
             <li>BodyParts</li>

@@ -1,6 +1,3 @@
-using System;
-using System.IO;
-using System.Linq;
 using System.Xml.Linq;
 using ArchoStorage.Core;
 using ArchoStorage.Domain;
@@ -68,6 +65,48 @@ namespace ArchoStorage.Tests
       XElement? building = def.Element("building");
       Assert.IsNotNull(building);
       Assert.AreEqual("false", ((string?)building.Element("repairable"))?.ToLowerInvariant());
+    }
+
+    [TestMethod]
+    public void BuildingDefXml_AllowsReinstallableBuildingsAndPreventsSelfNesting()
+    {
+      string xmlPath = FindModFile(
+        "1.7", "Defs", "ThingDefs_Buildings", "Buildings_ArchoStorage.xml");
+      XDocument doc = XDocument.Load(xmlPath);
+      XElement def = doc.Root!
+        .Elements("ThingDef")
+        .Single(e => (string?)e.Element("defName") == "ArchoStorage_Core");
+
+      XElement? building = def.Element("building");
+      Assert.IsNotNull(building);
+
+      XElement? fixedFilter = building.Element("fixedStorageSettings")?.Element("filter");
+      Assert.IsNotNull(fixedFilter);
+
+      string[] fixedDisallowedCategories = fixedFilter
+        .Element("disallowedCategories")?
+        .Elements("li")
+        .Select(e => e.Value.Trim())
+        .ToArray() ?? Array.Empty<string>();
+      CollectionAssert.DoesNotContain(fixedDisallowedCategories, "Buildings");
+      CollectionAssert.Contains(fixedDisallowedCategories, "Plants");
+
+      string[] fixedDisallowedDefs = fixedFilter
+        .Element("disallowedThingDefs")?
+        .Elements("li")
+        .Select(e => e.Value.Trim())
+        .ToArray() ?? Array.Empty<string>();
+      CollectionAssert.Contains(fixedDisallowedDefs, "ArchoStorage_Core");
+
+      XElement? defaultFilter = building.Element("defaultStorageSettings")?.Element("filter");
+      Assert.IsNotNull(defaultFilter);
+
+      string[] defaultCategories = defaultFilter
+        .Element("categories")?
+        .Elements("li")
+        .Select(e => e.Value.Trim())
+        .ToArray() ?? Array.Empty<string>();
+      CollectionAssert.Contains(defaultCategories, "Buildings");
     }
 
     private static string FindModFile(params string[] pathSegments)

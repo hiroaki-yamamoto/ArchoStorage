@@ -1,5 +1,3 @@
-using System;
-using System.Collections.Generic;
 using ArchoStorage.Core;
 using HarmonyLib;
 using RimWorld;
@@ -44,6 +42,12 @@ namespace ArchoStorage.Patches
         return false;
       }
 
+      if (x is Thing storedThing && MapComponent_ArchoStorageRegistry.IsStoredItem(storedThing))
+      {
+        __result = false;
+        return false;
+      }
+
       return true;
     }
 
@@ -78,6 +82,7 @@ namespace ArchoStorage.Patches
     {
       _wealthCalcMap = null;
       _wealthCalcRegistry = null;
+      _filteredHaulablesBuffer?.Clear();
     }
 
     /// <summary>
@@ -145,15 +150,17 @@ namespace ArchoStorage.Patches
         __result += registry.GetTotalSpawnedTrackedWealth();
       }
 
-      List<Thing> minifiedThings = ___map.listerThings?.ThingsInGroup(ThingRequestGroup.MinifiedThing)
-        ?? new List<Thing>();
-      for (int i = 0; i < minifiedThings.Count; i++)
+      List<Thing>? minifiedThings = ___map.listerThings?.ThingsInGroup(ThingRequestGroup.MinifiedThing);
+      if (minifiedThings != null)
       {
-        if (minifiedThings[i] is MinifiedThing mt
-          && mt.InnerThing is Building_ArchoStorage innerStorage
-          && innerStorage.WealthCountEnabled)
+        for (int i = 0; i < minifiedThings.Count; i++)
         {
-          __result += (float)innerStorage.Catalog.TotalMarketValue;
+          if (minifiedThings[i] is MinifiedThing mt
+            && mt.InnerThing is Building_ArchoStorage innerStorage
+            && innerStorage.WealthCountEnabled)
+          {
+            __result += (float)innerStorage.Catalog.TotalMarketValue;
+          }
         }
       }
     }

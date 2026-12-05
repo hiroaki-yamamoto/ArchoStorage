@@ -1,7 +1,4 @@
-using System;
-using System.Collections.Generic;
 using System.Diagnostics;
-using System.Threading.Tasks;
 using ArchoStorage.Domain;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -358,6 +355,101 @@ namespace ArchoStorage.Tests
       CollectionAssert.AreEqual(new[] { 1, 1, 1 }, StorageCatalog<FakeItem>.ComputeEvenCellCounts(3));
       CollectionAssert.AreEqual(new[] { 1 }, StorageCatalog<FakeItem>.ComputeEvenCellCounts(1));
       CollectionAssert.AreEqual(Array.Empty<int>(), StorageCatalog<FakeItem>.ComputeEvenCellCounts(0));
+    }
+
+    [TestMethod]
+    public void GetAvailableCount_ReturnsO1UnreservedCountForSpecificKey()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var normalRobe = new ItemGroupKey("Apparel_Robe", "Cloth", quality: 2, hitPoints: 100);
+      var goodRobe = new ItemGroupKey("Apparel_Robe", "Cloth", quality: 3, hitPoints: 100);
+
+      for (int i = 0; i < 5; i++)
+      {
+        catalog.Add(new FakeItem("Apparel_Robe", 1, 1, 40.0), normalRobe, isPerishable: false);
+      }
+
+      for (int i = 0; i < 3; i++)
+      {
+        catalog.Add(new FakeItem("Apparel_Robe", 1, 1, 60.0), goodRobe, isPerishable: false);
+      }
+
+      Assert.IsTrue(catalog.TryReserve(701, "Pawn_1", normalRobe, 2));
+      Assert.AreEqual(3L, catalog.GetAvailableCount(normalRobe));
+      Assert.AreEqual(3L, catalog.GetAvailableCount(goodRobe));
+      Assert.AreEqual(0L, catalog.GetAvailableCount(new ItemGroupKey("NonExistent")));
+    }
+
+    [TestMethod]
+    public void RegisterPlacedItemAndRemoveExactItem_50000NonStackables_StayO1AndZeroDrift()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var key = new ItemGroupKey("Apparel_Robe", "Cloth", quality: 2, hitPoints: 100);
+      var items = new List<FakeItem>(50_000);
+
+      var sw = Stopwatch.StartNew();
+      for (int i = 0; i < 50_000; i++)
+      {
+        var item = new FakeItem("Apparel_Robe", 1, 1, 19.37);
+        items.Add(item);
+        Assert.IsTrue(catalog.RegisterPlacedItem(item, key, isPerishable: false));
+      }
+
+      // Duplicate check stays O(1).
+      Assert.IsFalse(catalog.RegisterPlacedItem(items[25_000], key, isPerishable: false));
+
+      // Remove all 50,000 items from front/middle/back in O(1) each.
+      for (int i = 0; i < items.Count; i++)
+      {
+        Assert.IsTrue(catalog.RemoveExactItem(items[i], key));
+      }
+
+      sw.Stop();
+      Assert.AreEqual(0L, catalog.TotalItemCount);
+      Assert.AreEqual(0d, catalog.TotalMarketValue);
+      Assert.AreEqual(0, catalog.DistinctGroupCount);
+      Assert.IsLessThan(2000, sw.ElapsedMilliseconds, $"50k RegisterPlacedItem + RemoveExactItem took {sw.ElapsedMilliseconds} ms");
+    }
+
+    [TestMethod]
+    public void ConcurrentReserveReleaseAndExtract_RemainConsistent()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var key = new ItemGroupKey("Steel");
+      catalog.Add(new FakeItem("Steel", 10_000, 75, 1.9), key, isPerishable: false);
+
+      long extractedTotal = 0;
+      Parallel.For(0, 8, worker =>
+      {
+        for (int i = 0; i < 100; i++)
+        {
+          int jobId = (worker * 1000) + i;
+          string pawnId = $"Pawn_{worker}";
+          if (catalog.TryReserve(jobId, pawnId, key, 5))
+          {
+            Assert.IsTrue(catalog.HasReservation(pawnId, key, jobId));
+            Assert.IsTrue(catalog.HasReservation(pawnId, key));
+            if ((i & 1) == 0)
+            {
+              IReadOnlyList<FakeItem> pulled = catalog.Extract(key, 5, releaseJobId: jobId);
+              long pulledSum = 0;
+              for (int j = 0; j < pulled.Count; j++)
+              {
+                pulledSum += pulled[j].StackCount;
+              }
+
+              Interlocked.Add(ref extractedTotal, pulledSum);
+            }
+            else
+            {
+              catalog.ReleaseReservation(jobId);
+            }
+          }
+        }
+      });
+
+      Assert.AreEqual(10_000L - extractedTotal, catalog.TotalItemCount);
+      Assert.AreEqual(catalog.TotalItemCount, catalog.GetAvailableCount(key));
     }
   }
 }

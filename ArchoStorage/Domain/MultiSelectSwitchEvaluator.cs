@@ -1,6 +1,3 @@
-using System;
-using System.Collections.Generic;
-
 namespace ArchoStorage.Domain
 {
   /// <summary>
@@ -37,6 +34,38 @@ namespace ArchoStorage.Domain
     }
 
     /// <summary>
+    /// Allocation-free overload evaluating the combined switch state directly from
+    /// <paramref name="items"/> using <paramref name="selector"/>.
+    /// </summary>
+    public static bool EvaluateCombinedState<T>(IReadOnlyList<T> items, Func<T, bool> selector)
+    {
+      if (items is null)
+      {
+        throw new ArgumentNullException(nameof(items));
+      }
+
+      if (selector is null)
+      {
+        throw new ArgumentNullException(nameof(selector));
+      }
+
+      if (items.Count == 0)
+      {
+        return false;
+      }
+
+      for (int i = 0; i < items.Count; i++)
+      {
+        if (!selector(items[i]))
+        {
+          return false;
+        }
+      }
+
+      return true;
+    }
+
+    /// <summary>
     /// Computes the uniform target boolean state to apply to all selected
     /// buildings when the switch button is clicked.
     /// </summary>
@@ -45,6 +74,15 @@ namespace ArchoStorage.Domain
     public static bool ComputeNextToggleTarget(IEnumerable<bool> states)
     {
       return !EvaluateCombinedState(states);
+    }
+
+    /// <summary>
+    /// Allocation-free overload computing the uniform target boolean state directly
+    /// from <paramref name="items"/> using <paramref name="selector"/>.
+    /// </summary>
+    public static bool ComputeNextToggleTarget<T>(IReadOnlyList<T> items, Func<T, bool> selector)
+    {
+      return !EvaluateCombinedState(items, selector);
     }
   }
 }

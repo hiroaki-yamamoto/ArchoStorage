@@ -232,15 +232,15 @@ Items are grouped by type (`ThingDef`) and treated as separate entries whenever 
 
 - **Power Consumption Rules**:
   - `RefrigerationSwitch == OFF`: Consumes **0 W**. Storing items itself requires no power.
-  - `RefrigerationSwitch == ON`: Consumes **1 W per stored item** (`PowerOutput = -TotalItemCount` W).
+  - `RefrigerationSwitch == ON`: Consumes a fixed **1,200 W** regardless of item count (`PowerOutput = -1200` W).
 - **Power Deficit / Brownout Handling (Anti-Oscillation)**:
   - Refrigeration is **active** (`isRefrigerating == true`) only when:
     1. `RefrigerationSwitch == true`, AND
     2. The building is connected to a `PowerNet`, AND
-    3. The `PowerNet` can sustain the required load (`TotalItemCount` W) without total grid consumption exceeding generation (checked via `CompPowerTrader.PowerOn` and `PowerNet` surplus/battery check).
+    3. The `PowerNet` can sustain the required load (`1,200` W) without total grid consumption exceeding generation (checked via `CompPowerTrader.PowerOn` and `PowerNet` surplus/battery check).
   - **When consumption exceeds generation**:
     - `isRefrigerating` transitions to `false`, `PowerOutput` drops to `0` W (or minimal standby `0` W so the storage does not lock the rest of the colony's grid in a permanent brownout loop), and the building switches to the **OFF** texture.
-    - While suspended due to insufficient power, the building periodically (e.g., every `120` ticks) queries its `PowerNet` available generation surplus (`netGeneration - otherConsumption`). Only when available surplus `>= TotalItemCount` W (generation exceeds consumption by enough to power the storage) does `isRefrigerating` transition back to `true` and resume drawing `TotalItemCount` W.
+    - While suspended due to insufficient power, the building periodically (e.g., every `120` ticks) queries its `PowerNet` available generation surplus (`netGeneration - otherConsumption`). Only when available surplus `>= 1,200` W (generation exceeds consumption by enough to power the storage) does `isRefrigerating` transition back to `true` and resume drawing `1,200` W.
 - **Rotting & Melting Mechanics**:
   - **When `isRefrigerating == true`**: Rotting (`CompRottable`) and melting/heat spoilage are completely halted.
   - **When `isRefrigerating == false`**: Rotting and melting start or continue at the ambient temperature of the building's cell/room.
@@ -349,7 +349,7 @@ Opening via **Check Contents** displays a modal/resizable RimWorld `Window` cont
 | `Building_ArchoStorage` | `Building_Storage` + `IThingHolder` subclass; manages `ThingOwner`, `StorageCatalog`, switch states, `ExposeData`, gizmos, cell ingestion (`Notify_ReceivedThing`), `DeSpawn` (preserving contents on Uninstall), and `Destroy` (destroying stored contents on `DestroyMode.Deconstruct`). |
 | `StorageCatalog` | Pure/isolated in-memory indexer (`Dictionary<ItemGroupKey, ItemBucket>`); maintains `$O(1)$` `TotalItemCount`, `TotalMarketValue`, `PerishableBuckets`, and `VirtualReservation`s. |
 | `ItemGroupKey` | Immutable value-object (`readonly record struct` / `IEquatable<ItemGroupKey>`) capturing `ThingDef`, `Stuff`, `Quality`, `HitPoints`, `Tainted`, `Biocoded`, `Style`, `RotStage`, etc. |
-| `RefrigerationController` | Encapsulates power demand calculation (`1W * TotalItemCount`), `PowerNet` surplus hysteresis, `isRefrigerating` state, and lazy delta rot/melt progression. |
+| `RefrigerationController` | Encapsulates fixed power demand calculation (`1,200 W`), `PowerNet` surplus hysteresis, `isRefrigerating` state, and lazy delta rot/melt progression. |
 | `MapComponent_ArchoStorageRegistry` | Per-map registry mapping `ThingDef` / `ThingRequestGroup` to `Building_ArchoStorage` instances for `$O(1)$` Pawn item discovery. |
 | `Dialog_ArchoStorageSearch` | RimWorld `Window` implementing search, category filter, virtualized list, item details/attributes, quantity input, Retrieve, Equip, and Equip as Sidearm actions. |
 | `Command_ArchoToggle` | Custom `Command_Toggle` handling multi-selection mixed-state ("treated as OFF") evaluation and synchronized bulk toggle. |
@@ -390,14 +390,14 @@ Decouple pure C# domain logic from Unity/RimWorld runtime dependencies so unit t
 - `StorageCatalogTests`: Add/remove stackable & non-stackable items; verify `$O(1)` `TotalItemCount`, `TotalMarketValue`, `VirtualReservation` clamping, and 50,000-item insertion/query benchmark completes in milliseconds.
 - `QuantityResolverTests`: Empty/0 resolves to 1 stack (`min(stackLimit, available)`); non-stackable clamps to 1; values above 1 stack clamp properly.
 - `MultiSelectSwitchTests`: Mixed states `[true, false]` evaluate to `false` ("OFF") and toggle all targets to `true`; `[true, true]` evaluates to `true` and toggles all to `false`.
-- `RefrigerationControllerTests`: 0W when switch OFF; `1W * N` when ON; brownout suspends refrigeration and prevents oscillation until generation surplus `>= N`.
+- `RefrigerationControllerTests`: 0W when switch OFF; fixed 1,200W when ON; brownout suspends refrigeration and prevents oscillation until generation surplus `>= 1200`.
 
 ## 5.2 In-Game Integration & Stress Tests
 
 1. **50,000 Robes Stress Test**: Spawn 50,000 robes into `ArchoStorage_Core`. Verify stable TPS (60 FPS / max speed without stutter), hidden visuals, accurate Search Window scrolling, and `$O(1)` wealth recalculation.
 2. **Wall-Mounted Item Test**: Place `ArchoStorage_Core` directly adjacent to wall lamps, switches, and coolers on all 4 rotations; verify Pawns install, uninstall, and repair wall-mounted items without pathing/interaction errors.
 3. **Multi-Pawn Concurrency Test**: Assign 10+ Pawns to simultaneously haul items in, cook/craft using stored ingredients, eat stored meals, and equip stored gear; verify zero blocking and zero orphaned floor items on job cancellation.
-4. **Power & Refrigeration Test**: Toggle Refrigeration Switch (verify texture change OFF <-> ON, 0W vs 1W/item); induce grid overload (verify refrigeration disables, texture switches to OFF, items begin rotting/melting, and auto-resumes only when generation exceeds demand).
+4. **Power & Refrigeration Test**: Toggle Refrigeration Switch (verify texture change OFF <-> ON, 0W vs fixed 1,200W); induce grid overload (verify refrigeration disables, texture switches to OFF, items begin rotting/melting, and auto-resumes only when generation exceeds demand).
 5. **Wealth & Forbid Switches**: Toggle Wealth Count Switch and verify colony wealth graph/readout changes by exact `TotalMarketValue`; toggle Forbid Switch and verify retrieved items spawn forbidden (ON) vs allowed (OFF).
 6. **Simple Sidearms Test**: Test with neither installed (button disabled), Simple Sidearms installed (button enabled for weapons, equips as sidearm), and Simple Sidearms - Reworked installed (button enabled for weapons, equips as sidearm).
 7. **Uninstall / Reinstall Test**: Store mixed stackable and non-stackable items (and test with 50,000 items), Uninstall `ArchoStorage_Core`, verify no stored items drop on the floor, verify Pawns cannot target the uninstalled storage and TPS/wealth recount stays `$O(1)$`, save/reload while minified, then Reinstall and verify all items, counts, switch states, and storage filters are intact.
@@ -416,7 +416,7 @@ Decouple pure C# domain logic from Unity/RimWorld runtime dependencies so unit t
 | Deconstruct destroys stored items (not Uninstall) | §3.2, §4.1 |
 | Unlimited capacity & 50,000 robes performance | §3.3 |
 | Hidden stored items, multi-pawn concurrency | §3.3.1, §3.3.4 |
-| Refrigeration (1W/item, brownout disable/resume, rot & melt) | §3.4 |
+| Refrigeration (fixed 1,200W, brownout disable/resume, rot & melt) | §3.4 |
 | Wealth Count Switch (default ON) | §3.5, §3.6 |
 | Forbid Switch (default ON) | §3.6, §3.7 |
 | Multi-select mixed = OFF & bulk toggle | §3.6 |

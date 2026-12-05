@@ -9,7 +9,7 @@
   <ArchoStorage_WealthCount_Desc>Toggle whether the market value of items stored inside is counted toward colony wealth.</ArchoStorage_WealthCount_Desc>
 
   <ArchoStorage_Refrigeration_Label>Refrigeration</ArchoStorage_Refrigeration_Label>
-  <ArchoStorage_Refrigeration_Desc>Toggle per-item cryo-stasis refrigeration. Consumes 1 W per stored item when active and stops rotting and melting. Suspends automatically if grid power is insufficient.</ArchoStorage_Refrigeration_Desc>
+  <ArchoStorage_Refrigeration_Desc>Toggle cryo-stasis refrigeration. Consumes a fixed 1,200 W when active and stops rotting and melting. Suspends automatically if grid power is insufficient.</ArchoStorage_Refrigeration_Desc>
 
   <ArchoStorage_ForbidOnRetrieve_Label>Forbid retrieved</ArchoStorage_ForbidOnRetrieve_Label>
   <ArchoStorage_ForbidOnRetrieve_Desc>Toggle whether items retrieved via the search window are marked as forbidden when ejected.</ArchoStorage_ForbidOnRetrieve_Desc>

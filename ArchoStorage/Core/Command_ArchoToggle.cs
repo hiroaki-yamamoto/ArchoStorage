@@ -1,5 +1,3 @@
-using System;
-using System.Collections.Generic;
 using ArchoStorage.Domain;
 using Verse;
 
@@ -13,7 +11,7 @@ namespace ArchoStorage.Core
     /// <summary>Toggles whether stored market value counts toward colony wealth.</summary>
     WealthCount,
 
-    /// <summary>Toggles per-item cryo-stasis refrigeration (1 W per stored item).</summary>
+    /// <summary>Toggles cryo-stasis refrigeration (fixed 1,200 W).</summary>
     Refrigeration,
 
     /// <summary>Toggles whether retrieved items spawn forbidden.</summary>
@@ -69,53 +67,18 @@ namespace ArchoStorage.Core
 
     private bool EvaluateActiveState()
     {
-      List<Building_ArchoStorage> targets = CollectSelectedBuildings();
-      var states = new List<bool>(targets.Count);
-      for (int i = 0; i < targets.Count; i++)
-      {
-        states.Add(_getter(targets[i]));
-      }
-
-      return MultiSelectSwitchEvaluator.EvaluateCombinedState(states);
+      return ArchoStorageSelectionUtility.EvaluateCombinedForSelection(_owner, _getter);
     }
 
     private void ApplyBulkToggle()
     {
-      List<Building_ArchoStorage> targets = CollectSelectedBuildings();
-      var states = new List<bool>(targets.Count);
-      for (int i = 0; i < targets.Count; i++)
-      {
-        states.Add(_getter(targets[i]));
-      }
-
-      bool nextState = MultiSelectSwitchEvaluator.ComputeNextToggleTarget(states);
+      List<Building_ArchoStorage> targets =
+        ArchoStorageSelectionUtility.CollectSelectedBuildings(_owner, requireSpawned: false);
+      bool nextState = MultiSelectSwitchEvaluator.ComputeNextToggleTarget(targets, _getter);
       for (int i = 0; i < targets.Count; i++)
       {
         _setter(targets[i], nextState);
       }
-    }
-
-    private List<Building_ArchoStorage> CollectSelectedBuildings()
-    {
-      var result = new List<Building_ArchoStorage>();
-      List<object>? selected = Find.Selector?.SelectedObjects;
-      if (selected != null)
-      {
-        for (int i = 0; i < selected.Count; i++)
-        {
-          if (selected[i] is Building_ArchoStorage storage && !storage.Destroyed)
-          {
-            result.Add(storage);
-          }
-        }
-      }
-
-      if (result.Count == 0 && !_owner.Destroyed)
-      {
-        result.Add(_owner);
-      }
-
-      return result;
     }
   }
 }

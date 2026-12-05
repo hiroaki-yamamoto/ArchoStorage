@@ -1,6 +1,3 @@
-using System;
-using System.Collections.Generic;
-
 namespace ArchoStorage.Domain
 {
   /// <summary>
@@ -138,7 +135,7 @@ namespace ArchoStorage.Domain
   /// market value totals, perishable-only tracking, and virtual job reservations.
   /// </summary>
   /// <typeparam name="TItem">Item entity type.</typeparam>
-  public sealed class StorageCatalog<TItem>
+  public sealed class StorageCatalog<TItem> where TItem : notnull
   {
     private const int VirtualMergeCap = 1_000_000_000;
 
@@ -154,12 +151,47 @@ namespace ArchoStorage.Domain
 
       public ItemGroupKey Key { get; }
       public List<TItem> Items { get; } = new();
+      public Dictionary<TItem, int> ItemIndices { get; } = new();
+      public HashSet<int> ReservedJobIds { get; } = new();
       public long TotalCount { get; set; }
       public long ReservedCount { get; set; }
       public double UnitMarketValue { get; set; }
       public int StackLimit { get; }
       public bool IsPerishable { get; }
       public long AvailableCount => Math.Max(0L, TotalCount - ReservedCount);
+
+      public bool ContainsItem(TItem item) => ItemIndices.ContainsKey(item);
+
+      public int IndexOfItem(TItem item) => ItemIndices.TryGetValue(item, out int index) ? index : -1;
+
+      public void AddItem(TItem item)
+      {
+        int index = Items.Count;
+        Items.Add(item);
+        ItemIndices[item] = index;
+      }
+
+      /// <summary>
+      /// Removes the item at <paramref name="index"/> in O(1) using swap-with-last,
+      /// preserving front indices whenever removing from the tail.
+      /// </summary>
+      public void RemoveItemAt(int index)
+      {
+        int lastIndex = Items.Count - 1;
+        TItem removed = Items[index];
+        if (index != lastIndex)
+        {
+          TItem moved = Items[lastIndex];
+          Items[index] = moved;
+          ItemIndices[moved] = index;
+        }
+
+        Items.RemoveAt(lastIndex);
+        if (ItemIndices.TryGetValue(removed, out int recordedIndex) && recordedIndex == index)
+        {
+          ItemIndices.Remove(removed);
+        }
+      }
     }
 
     private readonly record struct ReservationKey(int JobId, ItemGroupKey ItemKey);
@@ -286,7 +318,7 @@ namespace ArchoStorage.Domain
 
       lock (_syncRoot)
       {
-        if (_buckets.TryGetValue(key, out Bucket? existingBucket) && existingBucket.Items.Contains(item))
+        if (_buckets.TryGetValue(key, out Bucket? existingBucket) && existingBucket.ContainsItem(item))
         {
           return false;
         }
@@ -363,6 +395,7 @@ namespace ArchoStorage.Domain
         }
 
         jobKeys.Add(key);
+        bucket.ReservedJobIds.Add(jobId);
         bucket.ReservedCount += quantity;
         return true;
       }
@@ -389,12 +422,24 @@ namespace ArchoStorage.Domain
             released += reservation.Quantity;
             if (_buckets.TryGetValue(reservation.Key, out Bucket? bucket))
             {
+              bucket.ReservedJobIds.Remove(jobId);
               bucket.ReservedCount = Math.Max(0L, bucket.ReservedCount - reservation.Quantity);
             }
           }
         }
 
         return released;
+      }
+    }
+
+    /// <summary>
+    /// Returns the unreserved unit count for a specific <paramref name="key"/> in O(1) with zero allocations.
+    /// </summary>
+    public long GetAvailableCount(ItemGroupKey key)
+    {
+      lock (_syncRoot)
+      {
+        return _buckets.TryGetValue(key, out Bucket? bucket) ? bucket.AvailableCount : 0L;
       }
     }
 
@@ -430,9 +475,14 @@ namespace ArchoStorage.Domain
             && string.Equals(reservation.PawnId, pawnId, StringComparison.Ordinal);
         }
 
-        foreach (VirtualReservation reservation in _reservations.Values)
+        if (!_buckets.TryGetValue(key, out Bucket? bucket) || bucket.ReservedJobIds.Count == 0)
         {
-          if (reservation.Key.Equals(key)
+          return false;
+        }
+
+        foreach (int reservedJobId in bucket.ReservedJobIds)
+        {
+          if (_reservations.TryGetValue(new ReservationKey(reservedJobId, key), out VirtualReservation reservation)
             && string.Equals(reservation.PawnId, pawnId, StringComparison.Ordinal))
           {
             return true;
@@ -502,10 +552,12 @@ namespace ArchoStorage.Domain
           {
             long clamped = bucket.AvailableCount;
             _reservations[resKey] = new VirtualReservation(resKey.JobId, reservation.PawnId, resKey.ItemKey, clamped);
+            bucket.ReservedJobIds.Add(resKey.JobId);
             bucket.ReservedCount += clamped;
           }
           else
           {
+            bucket.ReservedJobIds.Add(resKey.JobId);
             bucket.ReservedCount += reservation.Quantity;
           }
         }
@@ -534,21 +586,17 @@ namespace ArchoStorage.Domain
 
       lock (_syncRoot)
       {
-        if (releaseJobId.HasValue
-          && _reservations.Remove(new ReservationKey(releaseJobId.Value, key), out VirtualReservation res))
+        if (releaseJobId.HasValue)
         {
-          if (_reservationKeysByJob.TryGetValue(releaseJobId.Value, out HashSet<ItemGroupKey>? jobKeys))
+          var resKey = new ReservationKey(releaseJobId.Value, key);
+          if (_reservations.TryGetValue(resKey, out VirtualReservation res))
           {
-            jobKeys.Remove(key);
-            if (jobKeys.Count == 0)
+            RemoveReservationInternal(resKey);
+            if (_buckets.TryGetValue(res.Key, out Bucket? resBucket))
             {
-              _reservationKeysByJob.Remove(releaseJobId.Value);
+              resBucket.ReservedJobIds.Remove(releaseJobId.Value);
+              resBucket.ReservedCount = Math.Max(0L, resBucket.ReservedCount - res.Quantity);
             }
-          }
-
-          if (_buckets.TryGetValue(res.Key, out Bucket? resBucket))
-          {
-            resBucket.ReservedCount = Math.Max(0L, resBucket.ReservedCount - res.Quantity);
           }
         }
 
@@ -606,7 +654,7 @@ namespace ArchoStorage.Domain
     }
 
     /// <summary>
-    /// Removes a specific item instance directly (e.g., if spoiled or destroyed internally).
+    /// Removes a specific item instance directly in O(1) (e.g., if spoiled or destroyed internally).
     /// </summary>
     public bool RemoveExactItem(TItem item, ItemGroupKey key)
     {
@@ -622,23 +670,19 @@ namespace ArchoStorage.Domain
           return false;
         }
 
-        int idx = bucket.Items.IndexOf(item);
+        int idx = bucket.IndexOfItem(item);
         if (idx < 0)
         {
           return false;
         }
 
         int count = _adapter.GetStackCount(item);
-        bucket.Items.RemoveAt(idx);
+        bucket.RemoveItemAt(idx);
         bucket.TotalCount = Math.Max(0L, bucket.TotalCount - count);
         _totalItemCount = Math.Max(0L, _totalItemCount - count);
         _totalMarketValue = Math.Max(0d, _totalMarketValue - (bucket.UnitMarketValue * count));
 
-        if (bucket.TotalCount <= 0 || bucket.Items.Count == 0)
-        {
-          RemoveBucketInternal(key, bucket);
-        }
-
+        FinalizeBucketMutationUnlocked(key, bucket);
         return true;
       }
     }
@@ -663,7 +707,7 @@ namespace ArchoStorage.Domain
           int c = _adapter.GetStackCount(bucket.Items[i]);
           if (c <= 0)
           {
-            bucket.Items.RemoveAt(i);
+            bucket.RemoveItemAt(i);
           }
           else
           {
@@ -676,21 +720,7 @@ namespace ArchoStorage.Domain
         _totalItemCount = Math.Max(0L, _totalItemCount + delta);
         _totalMarketValue = Math.Max(0d, _totalMarketValue + (bucket.UnitMarketValue * delta));
 
-        if (bucket.TotalCount <= 0 || bucket.Items.Count == 0)
-        {
-          RemoveBucketInternal(key, bucket);
-        }
-        else if (bucket.ReservedCount > bucket.TotalCount)
-        {
-          ClampReservationsToBucketTotalUnlocked(key, bucket);
-        }
-
-        if (_buckets.Count == 0)
-        {
-          _totalItemCount = 0;
-          _totalMarketValue = 0d;
-        }
-
+        FinalizeBucketMutationUnlocked(key, bucket);
         return true;
       }
     }
@@ -730,37 +760,14 @@ namespace ArchoStorage.Domain
     /// <summary>
     /// Returns total unreserved count for a given <paramref name="defName"/>.
     /// </summary>
-    public long GetAvailableCountByDef(string defName)
-    {
-      if (string.IsNullOrEmpty(defName))
-      {
-        return 0;
-      }
-
-      lock (_syncRoot)
-      {
-        if (!_keysByDef.TryGetValue(defName, out HashSet<ItemGroupKey>? keys))
-        {
-          return 0;
-        }
-
-        long sum = 0;
-        foreach (ItemGroupKey key in keys)
-        {
-          if (_buckets.TryGetValue(key, out Bucket? bucket))
-          {
-            sum += bucket.AvailableCount;
-          }
-        }
-
-        return sum;
-      }
-    }
+    public long GetAvailableCountByDef(string defName) => SumByDef(defName, availableOnly: true);
 
     /// <summary>
     /// Returns total stored count (including reserved) for a given <paramref name="defName"/>.
     /// </summary>
-    public long GetTotalCountByDef(string defName)
+    public long GetTotalCountByDef(string defName) => SumByDef(defName, availableOnly: false);
+
+    private long SumByDef(string defName, bool availableOnly)
     {
       if (string.IsNullOrEmpty(defName))
       {
@@ -779,7 +786,7 @@ namespace ArchoStorage.Domain
         {
           if (_buckets.TryGetValue(key, out Bucket? bucket))
           {
-            sum += bucket.TotalCount;
+            sum += availableOnly ? bucket.AvailableCount : bucket.TotalCount;
           }
         }
 
@@ -814,19 +821,10 @@ namespace ArchoStorage.Domain
         var snapshots = new List<StorageBucketSnapshot<TItem>>(_buckets.Count);
         foreach (Bucket bucket in _buckets.Values)
         {
-          if (bucket.Items.Count == 0 || bucket.TotalCount <= 0)
+          if (bucket.Items.Count > 0 && bucket.TotalCount > 0)
           {
-            continue;
+            snapshots.Add(CreateSnapshotUnlocked(bucket));
           }
-
-          snapshots.Add(new StorageBucketSnapshot<TItem>(
-            bucket.Key,
-            bucket.Items[0],
-            bucket.TotalCount,
-            bucket.ReservedCount,
-            bucket.UnitMarketValue,
-            bucket.StackLimit,
-            bucket.IsPerishable));
         }
 
         return snapshots;
@@ -857,14 +855,7 @@ namespace ArchoStorage.Domain
             && bucket.Items.Count > 0
             && bucket.TotalCount > 0)
           {
-            snapshots.Add(new StorageBucketSnapshot<TItem>(
-              bucket.Key,
-              bucket.Items[0],
-              bucket.TotalCount,
-              bucket.ReservedCount,
-              bucket.UnitMarketValue,
-              bucket.StackLimit,
-              bucket.IsPerishable));
+            snapshots.Add(CreateSnapshotUnlocked(bucket));
           }
         }
 
@@ -969,6 +960,7 @@ namespace ArchoStorage.Domain
         foreach (Bucket bucket in _buckets.Values)
         {
           bucket.ReservedCount = 0;
+          bucket.ReservedJobIds.Clear();
         }
       }
     }
@@ -1051,7 +1043,7 @@ namespace ArchoStorage.Domain
 
       if (!absorbed)
       {
-        bucket.Items.Add(item);
+        bucket.AddItem(item);
       }
 
       bucket.TotalCount += count;
@@ -1087,29 +1079,33 @@ namespace ArchoStorage.Domain
         }
       }
 
-      if (bucket.ReservedCount > 0)
+      if (bucket.ReservedJobIds.Count > 0)
       {
-        var toRemove = new List<ReservationKey>();
-        foreach (KeyValuePair<ReservationKey, VirtualReservation> kvp in _reservations)
+        foreach (int jobId in bucket.ReservedJobIds)
         {
-          if (kvp.Key.ItemKey.Equals(key))
-          {
-            toRemove.Add(kvp.Key);
-          }
+          RemoveReservationInternal(new ReservationKey(jobId, key));
         }
 
-        foreach (ReservationKey resKey in toRemove)
-        {
-          _reservations.Remove(resKey);
-          if (_reservationKeysByJob.TryGetValue(resKey.JobId, out HashSet<ItemGroupKey>? jobKeys))
-          {
-            jobKeys.Remove(resKey.ItemKey);
-            if (jobKeys.Count == 0)
-            {
-              _reservationKeysByJob.Remove(resKey.JobId);
-            }
-          }
-        }
+        bucket.ReservedJobIds.Clear();
+        bucket.ReservedCount = 0;
+      }
+    }
+
+    private void FinalizeBucketMutationUnlocked(ItemGroupKey key, Bucket bucket)
+    {
+      if (bucket.TotalCount <= 0 || bucket.Items.Count == 0)
+      {
+        RemoveBucketInternal(key, bucket);
+      }
+      else if (bucket.ReservedCount > bucket.TotalCount)
+      {
+        ClampReservationsToBucketTotalUnlocked(key, bucket);
+      }
+
+      if (_buckets.Count == 0)
+      {
+        _totalItemCount = 0;
+        _totalMarketValue = 0d;
       }
     }
 
@@ -1125,7 +1121,7 @@ namespace ArchoStorage.Domain
 
       if (hasPreferred && preferredItem is not null)
       {
-        int prefIdx = bucket.Items.IndexOf(preferredItem);
+        int prefIdx = bucket.IndexOfItem(preferredItem);
         if (prefIdx >= 0)
         {
           removedTotal += ExtractFromIndexUnlocked(bucket, prefIdx, ref remaining, extracted);
@@ -1142,21 +1138,7 @@ namespace ArchoStorage.Domain
       _totalItemCount = Math.Max(0L, _totalItemCount - removedTotal);
       _totalMarketValue = Math.Max(0d, _totalMarketValue - (bucket.UnitMarketValue * removedTotal));
 
-      if (bucket.TotalCount <= 0 || bucket.Items.Count == 0)
-      {
-        RemoveBucketInternal(key, bucket);
-      }
-      else if (bucket.ReservedCount > bucket.TotalCount)
-      {
-        ClampReservationsToBucketTotalUnlocked(key, bucket);
-      }
-
-      if (_buckets.Count == 0)
-      {
-        _totalItemCount = 0;
-        _totalMarketValue = 0d;
-      }
-
+      FinalizeBucketMutationUnlocked(key, bucket);
       return extracted;
     }
 
@@ -1170,7 +1152,7 @@ namespace ArchoStorage.Domain
       int sourceCount = _adapter.GetStackCount(source);
       if (sourceCount <= 0)
       {
-        bucket.Items.RemoveAt(index);
+        bucket.RemoveItemAt(index);
         return 0;
       }
 
@@ -1182,7 +1164,7 @@ namespace ArchoStorage.Domain
         int take = (int)Math.Min(remaining, Math.Min(sourceCount, stepLimit));
         if (take == sourceCount)
         {
-          bucket.Items.RemoveAt(index);
+          bucket.RemoveItemAt(index);
           extracted.Add(source);
           sourceCount = 0;
         }
@@ -1203,25 +1185,18 @@ namespace ArchoStorage.Domain
     private void ClampReservationsToBucketTotalUnlocked(ItemGroupKey key, Bucket bucket)
     {
       long excess = bucket.ReservedCount - bucket.TotalCount;
-      if (excess <= 0)
+      if (excess <= 0 || bucket.ReservedJobIds.Count == 0)
       {
         return;
       }
 
-      var matchingKeys = new List<ReservationKey>();
-      foreach (ReservationKey resKey in _reservations.Keys)
+      var jobIds = new List<int>(bucket.ReservedJobIds);
+      for (int i = 0; i < jobIds.Count && excess > 0; i++)
       {
-        if (resKey.ItemKey.Equals(key))
-        {
-          matchingKeys.Add(resKey);
-        }
-      }
-
-      for (int i = 0; i < matchingKeys.Count && excess > 0; i++)
-      {
-        ReservationKey resKey = matchingKeys[i];
+        var resKey = new ReservationKey(jobIds[i], key);
         if (!_reservations.TryGetValue(resKey, out VirtualReservation reservation))
         {
+          bucket.ReservedJobIds.Remove(jobIds[i]);
           continue;
         }
 
@@ -1229,6 +1204,7 @@ namespace ArchoStorage.Domain
         {
           excess -= reservation.Quantity;
           bucket.ReservedCount = Math.Max(0L, bucket.ReservedCount - reservation.Quantity);
+          bucket.ReservedJobIds.Remove(jobIds[i]);
           RemoveReservationInternal(resKey);
         }
         else
@@ -1239,6 +1215,18 @@ namespace ArchoStorage.Domain
           excess = 0;
         }
       }
+    }
+
+    private static StorageBucketSnapshot<TItem> CreateSnapshotUnlocked(Bucket bucket)
+    {
+      return new StorageBucketSnapshot<TItem>(
+        bucket.Key,
+        bucket.Items[0],
+        bucket.TotalCount,
+        bucket.ReservedCount,
+        bucket.UnitMarketValue,
+        bucket.StackLimit,
+        bucket.IsPerishable);
     }
 
     private static StorageBucketItems<TItem>? CreateBucketItemsUnlocked(

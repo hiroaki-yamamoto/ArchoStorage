@@ -1,23 +1,21 @@
-using System;
-using System.Collections.Generic;
 using System.Runtime.CompilerServices;
-using ArchoStorage.Domain;
-using RimWorld;
 using Verse;
 
 namespace ArchoStorage.Core
 {
   /// <summary>
   /// Per-map registry tracking all spawned <see cref="Building_ArchoStorage"/> cores
-  /// for fast O(1)/O(K) item discovery, wealth computation, and resource counting.
+  /// for fast lock-free O(1) cell lookup, wealth computation, and job reservation release.
   /// </summary>
   public sealed class MapComponent_ArchoStorageRegistry : MapComponent
   {
     private static readonly ConditionalWeakTable<Map, MapComponent_ArchoStorageRegistry> MapCache = new();
+    private static readonly object MapAttachLock = new();
 
     private readonly object _syncRoot = new();
     private readonly HashSet<Building_ArchoStorage> _buildings = new();
-    private Building_ArchoStorage?[]? _storageByCell;
+    private volatile Building_ArchoStorage?[]? _storageByCell;
+    private volatile Building_ArchoStorage[] _spawnedSnapshot = Array.Empty<Building_ArchoStorage>();
     private volatile int _spawnedBuildingCount;
 
     /// <summary>
@@ -38,15 +36,19 @@ namespace ArchoStorage.Core
     public override void FinalizeInit()
     {
       base.FinalizeInit();
-      List<Building_ArchoStorage> buildings = GetSpawnedBuildings();
+      IReadOnlyList<Building_ArchoStorage> buildings = GetSpawnedBuildingsSnapshot();
       for (int i = 0; i < buildings.Count; i++)
       {
-        buildings[i].OnMapLoadFinalized();
+        Building_ArchoStorage b = buildings[i];
+        if (b != null && b.Spawned && !b.Destroyed)
+        {
+          b.OnMapLoadFinalized();
+        }
       }
     }
 
     /// <summary>
-    /// Gets or creates the registry component for <paramref name="map"/>.
+    /// Gets or creates the registry component for <paramref name="map"/> in a thread-safe manner.
     /// </summary>
     public static MapComponent_ArchoStorageRegistry? GetForMap(Map? map)
     {
@@ -60,18 +62,26 @@ namespace ArchoStorage.Core
         return cached;
       }
 
-      MapComponent_ArchoStorageRegistry? comp = map.GetComponent<MapComponent_ArchoStorageRegistry>();
-      if (comp == null)
+      lock (MapAttachLock)
       {
-        comp = new MapComponent_ArchoStorageRegistry(map);
-        map.components.Add(comp);
-      }
-      else
-      {
-        MapCache.AddOrUpdate(map, comp);
-      }
+        if (MapCache.TryGetValue(map, out cached))
+        {
+          return cached;
+        }
 
-      return comp;
+        MapComponent_ArchoStorageRegistry? comp = map.GetComponent<MapComponent_ArchoStorageRegistry>();
+        if (comp == null)
+        {
+          comp = new MapComponent_ArchoStorageRegistry(map);
+          map.components.Add(comp);
+        }
+        else
+        {
+          MapCache.AddOrUpdate(map, comp);
+        }
+
+        return comp;
+      }
     }
 
     /// <summary>
@@ -168,7 +178,7 @@ namespace ArchoStorage.Core
       lock (_syncRoot)
       {
         _buildings.Add(building);
-        _spawnedBuildingCount = _buildings.Count;
+        RebuildSnapshotUnlocked();
         SetBuildingCellsUnlocked(building, building);
       }
     }
@@ -186,9 +196,69 @@ namespace ArchoStorage.Core
       lock (_syncRoot)
       {
         _buildings.Remove(building);
-        _spawnedBuildingCount = _buildings.Count;
+        RebuildSnapshotUnlocked();
         SetBuildingCellsUnlocked(building, null, onlyIfOwnedBy: building);
       }
+    }
+
+    /// <summary>
+    /// Returns a lock-free, zero-allocation immutable snapshot of all registered
+    /// ArchoStorage buildings on this map.
+    /// </summary>
+    public IReadOnlyList<Building_ArchoStorage> GetSpawnedBuildingsSnapshot() => _spawnedSnapshot;
+
+    /// <summary>
+    /// Returns a newly copied list of all currently spawned ArchoStorage buildings on this map.
+    /// </summary>
+    public List<Building_ArchoStorage> GetSpawnedBuildings()
+    {
+      Building_ArchoStorage[] snapshot = _spawnedSnapshot;
+      var list = new List<Building_ArchoStorage>(snapshot.Length);
+      for (int i = 0; i < snapshot.Length; i++)
+      {
+        Building_ArchoStorage b = snapshot[i];
+        if (b != null && b.Spawned && !b.Destroyed)
+        {
+          list.Add(b);
+        }
+      }
+
+      return list;
+    }
+
+    /// <summary>
+    /// Computes the total market value of all spawned ArchoStorage buildings
+    /// that currently have their Wealth Count switch enabled, in O(B) lock-free time
+    /// where B is the number of ArchoStorage buildings on the map.
+    /// </summary>
+    public float GetTotalSpawnedTrackedWealth()
+    {
+      double total = 0d;
+      Building_ArchoStorage[] snapshot = _spawnedSnapshot;
+      for (int i = 0; i < snapshot.Length; i++)
+      {
+        Building_ArchoStorage b = snapshot[i];
+        if (b != null && b.Spawned && !b.Destroyed && b.WealthCountEnabled)
+        {
+          total += b.Catalog.TotalMarketValue;
+        }
+      }
+
+      return total > float.MaxValue ? float.MaxValue : (float)total;
+    }
+
+    private void RebuildSnapshotUnlocked()
+    {
+      _spawnedBuildingCount = _buildings.Count;
+      if (_buildings.Count == 0)
+      {
+        _spawnedSnapshot = Array.Empty<Building_ArchoStorage>();
+        return;
+      }
+
+      var snapshot = new Building_ArchoStorage[_buildings.Count];
+      _buildings.CopyTo(snapshot);
+      _spawnedSnapshot = snapshot;
     }
 
     private void SetBuildingCellsUnlocked(
@@ -207,14 +277,16 @@ namespace ArchoStorage.Core
         return;
       }
 
-      if (_storageByCell == null || _storageByCell.Length != totalCells)
+      Building_ArchoStorage?[]? grid = _storageByCell;
+      if (grid == null || grid.Length != totalCells)
       {
         if (value == null)
         {
           return;
         }
 
-        _storageByCell = new Building_ArchoStorage?[totalCells];
+        grid = new Building_ArchoStorage?[totalCells];
+        _storageByCell = grid;
       }
 
       foreach (IntVec3 cell in building.OccupiedRect())
@@ -225,55 +297,14 @@ namespace ArchoStorage.Core
         }
 
         int idx = map.cellIndices.CellToIndex(cell);
-        if ((uint)idx < (uint)_storageByCell.Length)
+        if ((uint)idx < (uint)grid.Length)
         {
-          if (onlyIfOwnedBy == null || ReferenceEquals(_storageByCell[idx], onlyIfOwnedBy))
+          if (onlyIfOwnedBy == null || ReferenceEquals(grid[idx], onlyIfOwnedBy))
           {
-            _storageByCell[idx] = value;
+            grid[idx] = value;
           }
         }
       }
-    }
-
-    /// <summary>
-    /// Returns a snapshot list of all currently spawned ArchoStorage buildings on this map.
-    /// </summary>
-    public List<Building_ArchoStorage> GetSpawnedBuildings()
-    {
-      lock (_syncRoot)
-      {
-        var list = new List<Building_ArchoStorage>(_buildings.Count);
-        foreach (Building_ArchoStorage b in _buildings)
-        {
-          if (b != null && b.Spawned && !b.Destroyed)
-          {
-            list.Add(b);
-          }
-        }
-
-        return list;
-      }
-    }
-
-    /// <summary>
-    /// Computes the total market value of all spawned ArchoStorage buildings
-    /// that currently have their Wealth Count switch enabled, in O(B) time
-    /// where B is the number of ArchoStorage buildings on the map.
-    /// </summary>
-    public float GetTotalSpawnedTrackedWealth()
-    {
-      double total = 0d;
-      List<Building_ArchoStorage> buildings = GetSpawnedBuildings();
-      for (int i = 0; i < buildings.Count; i++)
-      {
-        Building_ArchoStorage b = buildings[i];
-        if (b.WealthCountEnabled)
-        {
-          total += b.Catalog.TotalMarketValue;
-        }
-      }
-
-      return total > float.MaxValue ? float.MaxValue : (float)total;
     }
   }
 }

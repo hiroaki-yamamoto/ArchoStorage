@@ -85,7 +85,7 @@ This library aims to create a mod for RimWorld that provides high-capacity stora
 - To achieve the above, keeping physical entities on the map and applying "large-stack merging" only to raw materials and general consumables is being considered as one idea, though a better approach should be adopted if available.
 - Provides a refrigeration function
 - Provides a function to choose whether the market value of stored items is counted toward colony wealth
-- Storing items requires no power. However, when the refrigeration function is enabled, it consumes 1W of power per stored item
+- Storing items requires no power. However, when the refrigeration function is enabled, it consumes a fixed 1,200W of power regardless of the number of stored items
   - If power consumption exceeds power generation, the refrigeration function is disabled until power generation exceeds consumption again
 
 ## Command Palette

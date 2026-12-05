@@ -1,4 +1,4 @@
-using System;
+using System.Buffers;
 
 namespace ArchoStorage.Domain
 {
@@ -9,6 +9,8 @@ namespace ArchoStorage.Domain
   /// </summary>
   public static class QuantityResolver
   {
+    private const int StackAllocThreshold = 256;
+
     /// <summary>
     /// Computes the exact item quantity to extract for a retrieval action.
     /// </summary>
@@ -39,7 +41,7 @@ namespace ArchoStorage.Domain
         return oneStackMax;
       }
 
-      if (!long.TryParse(rawInput.Trim(), out long parsed) || parsed <= 0)
+      if (!long.TryParse(rawInput.AsSpan().Trim(), out long parsed) || parsed <= 0)
       {
         return oneStackMax;
       }
@@ -49,6 +51,8 @@ namespace ArchoStorage.Domain
 
     /// <summary>
     /// Filters raw text input so only non-negative integer digits remain.
+    /// Uses a zero-allocation fast path when input already contains only ASCII digits
+    /// and avoids unbounded stack allocations for long inputs.
     /// </summary>
     public static string SanitizeNumericInput(string? rawInput)
     {
@@ -57,17 +61,48 @@ namespace ArchoStorage.Domain
         return string.Empty;
       }
 
-      Span<char> buffer = stackalloc char[rawInput.Length];
-      int idx = 0;
-      foreach (char c in rawInput)
+      bool allDigits = true;
+      for (int i = 0; i < rawInput.Length; i++)
       {
-        if (c >= '0' && c <= '9')
+        char c = rawInput[i];
+        if (c < '0' || c > '9')
         {
-          buffer[idx++] = c;
+          allDigits = false;
+          break;
         }
       }
 
-      return idx == 0 ? string.Empty : new string(buffer[..idx]);
+      if (allDigits)
+      {
+        return rawInput;
+      }
+
+      char[]? rented = null;
+      Span<char> buffer = rawInput.Length <= StackAllocThreshold
+        ? stackalloc char[rawInput.Length]
+        : (rented = ArrayPool<char>.Shared.Rent(rawInput.Length));
+
+      try
+      {
+        int idx = 0;
+        for (int i = 0; i < rawInput.Length; i++)
+        {
+          char c = rawInput[i];
+          if (c >= '0' && c <= '9')
+          {
+            buffer[idx++] = c;
+          }
+        }
+
+        return idx == 0 ? string.Empty : new string(buffer[..idx]);
+      }
+      finally
+      {
+        if (rented != null)
+        {
+          ArrayPool<char>.Shared.Return(rented);
+        }
+      }
     }
   }
 }

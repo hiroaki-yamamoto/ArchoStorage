@@ -1,10 +1,7 @@
-using System;
-using System.Collections.Generic;
 using ArchoStorage.Core;
 using ArchoStorage.Domain;
 using HarmonyLib;
 using RimWorld;
-using UnityEngine;
 using Verse;
 
 namespace ArchoStorage.Patches
@@ -54,6 +51,20 @@ namespace ArchoStorage.Patches
     [HarmonyPatch(typeof(ThingWithComps), "DrawAt")]
     [HarmonyPrefix]
     public static bool ThingWithComps_DrawAt_Prefix(ThingWithComps __instance)
+    {
+      return !MapComponent_ArchoStorageRegistry.IsStoredItem(__instance);
+    }
+
+    [HarmonyPatch(typeof(MinifiedThing), nameof(MinifiedThing.Print))]
+    [HarmonyPrefix]
+    public static bool MinifiedThing_Print_Prefix(MinifiedThing __instance)
+    {
+      return !MapComponent_ArchoStorageRegistry.IsStoredItem(__instance);
+    }
+
+    [HarmonyPatch(typeof(MinifiedThing), "DrawAt")]
+    [HarmonyPrefix]
+    public static bool MinifiedThing_DrawAt_Prefix(MinifiedThing __instance)
     {
       return !MapComponent_ArchoStorageRegistry.IsStoredItem(__instance);
     }

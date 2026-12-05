@@ -1,5 +1,4 @@
-using System;
-using System.Linq;
+using System.Linq.Expressions;
 using System.Reflection;
 using RimWorld;
 using Verse;
@@ -7,9 +6,10 @@ using Verse;
 namespace ArchoStorage.Integration
 {
   /// <summary>
-  /// Reflection-based soft-dependency adapter supporting both PeteTimesSix's
-  /// Simple Sidearms and Dreadarm's Simple Sidearms - Reworked without any
-  /// compile-time assembly reference.
+  /// Soft-dependency adapter supporting both PeteTimesSix's Simple Sidearms and
+  /// Dreadarm's Simple Sidearms - Reworked without any compile-time assembly reference.
+  /// Resolves external APIs once at initialization and compiles strongly-typed delegates
+  /// so runtime calls incur zero reflection overhead.
   /// </summary>
   public sealed class ReflectionSidearmBridge : ISidearmBridge
   {
@@ -25,16 +25,68 @@ namespace ArchoStorage.Integration
       "Dreadarm.SimpleSidearms"
     };
 
-    private static ReflectionSidearmBridge? _instance;
+    private static readonly string[] EquipTypeNames =
+    {
+      "PeteTimesSix.SimpleSidearms.Utilities.WeaponAssingment",
+      "PeteTimesSix.SimpleSidearms.Utilities.WeaponAssignment",
+      "Dreadarm.SimpleSidearms.Utilities.WeaponAssingment",
+      "Dreadarm.SimpleSidearms.Utilities.WeaponAssignment",
+      "Dreadarm.SimpleSidearms.Api.V1.SidearmsApi",
+      "Dreadarm.SimpleSidearms.Api.V1.SimpleSidearmsApi"
+    };
+
+    private static readonly string[] EquipMethodNames =
+    {
+      "equipSpecificWeapon",
+      "EquipSidearm",
+      "TryEquipSidearm"
+    };
+
+    private static readonly string[] MemoryCompTypeNames =
+    {
+      "SimpleSidearms.rimworld.CompSidearmMemory",
+      "PeteTimesSix.SimpleSidearms.CompSidearmMemory",
+      "Dreadarm.SimpleSidearms.Rimworld.CompSidearmMemory",
+      "Dreadarm.SimpleSidearms.CompSidearmMemory"
+    };
+
+    private static readonly string[] CanCarryTypeNames =
+    {
+      "PeteTimesSix.SimpleSidearms.Utilities.StatCalculator",
+      "Dreadarm.SimpleSidearms.Utilities.StatCalculator",
+      "Dreadarm.SimpleSidearms.Api.V1.SidearmsApi"
+    };
+
+    private static readonly string[] CanCarryMethodNames =
+    {
+      "CanCarrySidearm"
+    };
+
+    private static readonly object InstanceLock = new();
+    private static volatile ReflectionSidearmBridge? _instance;
 
     private readonly bool _isModActive;
-    private readonly MethodInfo? _equipSpecificWeaponMethod;
-    private readonly MethodInfo? _getMemoryCompMethod;
-    private readonly MethodInfo? _informAddedMethod;
-    private readonly MethodInfo? _canCarrySidearmMethod;
+    private readonly Action<Pawn, ThingWithComps>? _equipSpecificWeapon;
+    private readonly Action<Pawn, ThingWithComps>? _informMemoryAdded;
+    private readonly Func<Pawn, ThingWithComps, bool>? _canCarrySidearm;
 
-    /// <summary>Singleton bridge instance.</summary>
-    public static ReflectionSidearmBridge Instance => _instance ??= new ReflectionSidearmBridge();
+    /// <summary>Thread-safe singleton bridge instance.</summary>
+    public static ReflectionSidearmBridge Instance
+    {
+      get
+      {
+        ReflectionSidearmBridge? current = _instance;
+        if (current != null)
+        {
+          return current;
+        }
+
+        lock (InstanceLock)
+        {
+          return _instance ??= new ReflectionSidearmBridge();
+        }
+      }
+    }
 
     private ReflectionSidearmBridge()
     {
@@ -45,31 +97,30 @@ namespace ArchoStorage.Integration
       }
 
       Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
-      foreach (Assembly asm in assemblies)
+      for (int i = 0; i < assemblies.Length; i++)
       {
+        Assembly asm = assemblies[i];
         string? asmName = asm.GetName().Name;
-        if (string.IsNullOrEmpty(asmName)
-          || !SidearmAssemblyNames.Any(n => string.Equals(asmName, n, StringComparison.OrdinalIgnoreCase)))
+        if (string.IsNullOrEmpty(asmName) || !ContainsOrdinalIgnoreCase(SidearmAssemblyNames, asmName))
         {
           continue;
         }
 
-        _equipSpecificWeaponMethod ??= FindEquipSpecificWeapon(asm);
-        if (_getMemoryCompMethod == null)
-        {
-          (_getMemoryCompMethod, _informAddedMethod) = FindMemoryCompMethods(asm);
-        }
-
-        _canCarrySidearmMethod ??= FindCanCarryMethod(asm);
+        _equipSpecificWeapon ??= FindAndCompileEquipDelegate(asm);
+        _informMemoryAdded ??= FindAndCompileMemoryInformDelegate(asm);
+        _canCarrySidearm ??= FindAndCompileCanCarryDelegate(asm);
       }
     }
 
     /// <summary>
-    /// Eagerly initializes and caches reflection handles at mod startup.
+    /// Eagerly initializes and caches compiled delegates at mod startup.
     /// </summary>
     public static void Initialize()
     {
-      _instance = new ReflectionSidearmBridge();
+      lock (InstanceLock)
+      {
+        _instance = new ReflectionSidearmBridge();
+      }
     }
 
     /// <inheritdoc />
@@ -110,32 +161,15 @@ namespace ArchoStorage.Integration
         return false;
       }
 
-      if (_canCarrySidearmMethod != null && item is ThingWithComps twc)
+      if (_canCarrySidearm != null && item is ThingWithComps twc)
       {
         try
         {
-          ParameterInfo[] ps = _canCarrySidearmMethod.GetParameters();
-          if (ps.Length == 3 && ps[2].ParameterType.IsByRef)
-          {
-            object?[] args = { twc.def, pawn, null };
-            object? res = _canCarrySidearmMethod.Invoke(null, args);
-            if (res is bool b)
-            {
-              return b;
-            }
-          }
-          else if (ps.Length == 2)
-          {
-            object? res = _canCarrySidearmMethod.Invoke(null, new object[] { pawn, twc });
-            if (res is bool b)
-            {
-              return b;
-            }
-          }
+          return _canCarrySidearm(pawn, twc);
         }
         catch
         {
-          // Ignore optional signature drift and fall back to base checks.
+          // Ignore optional runtime drift and fall back to base checks.
         }
       }
 
@@ -150,27 +184,13 @@ namespace ArchoStorage.Integration
         return false;
       }
 
-      // Primary path: Simple Sidearms WeaponAssingment.equipSpecificWeapon(Pawn, ThingWithComps, bool, bool)
-      if (_equipSpecificWeaponMethod != null)
+      // Primary path: compiled delegate to Simple Sidearms equipSpecificWeapon / EquipSidearm.
+      if (_equipSpecificWeapon != null)
       {
         try
         {
-          ParameterInfo[] parameters = _equipSpecificWeaponMethod.GetParameters();
-          if (parameters.Length == 4)
-          {
-            _equipSpecificWeaponMethod.Invoke(null, new object[] { pawn, weapon, false, true });
-            return true;
-          }
-          if (parameters.Length == 3)
-          {
-            _equipSpecificWeaponMethod.Invoke(null, new object[] { pawn, weapon, false });
-            return true;
-          }
-          if (parameters.Length == 2)
-          {
-            _equipSpecificWeaponMethod.Invoke(null, new object[] { pawn, weapon });
-            return true;
-          }
+          _equipSpecificWeapon(pawn, weapon);
+          return true;
         }
         catch (Exception ex)
         {
@@ -178,24 +198,19 @@ namespace ArchoStorage.Integration
         }
       }
 
-      // Secondary path: add to inventory + inform CompSidearmMemory
+      // Secondary path: add to inventory + compiled delegate to CompSidearmMemory.
       try
       {
         bool added = pawn.inventory?.innerContainer?.TryAddOrTransfer(weapon, false) ?? false;
-        if (added && _getMemoryCompMethod != null && _informAddedMethod != null)
+        if (added && _informMemoryAdded != null)
         {
-          object? memComp = _getMemoryCompMethod.Invoke(null, new object[] { pawn });
-          if (memComp != null)
-          {
-            _informAddedMethod.Invoke(memComp, new object[] { weapon });
-          }
-
+          _informMemoryAdded(pawn, weapon);
           return true;
         }
       }
       catch (Exception ex)
       {
-        Log.Error($"[ArchoStorage] Failed to equip sidearm via reflection: {ex}");
+        Log.Error($"[ArchoStorage] Failed to equip sidearm via delegate bridge: {ex}");
       }
 
       return false;
@@ -207,8 +222,7 @@ namespace ArchoStorage.Integration
       {
         foreach (ModContentPack mod in LoadedModManager.RunningMods)
         {
-          if (SidearmPackageIds.Any(id =>
-            string.Equals(mod.PackageId, id, StringComparison.OrdinalIgnoreCase)))
+          if (ContainsOrdinalIgnoreCase(SidearmPackageIds, mod.PackageId))
           {
             return true;
           }
@@ -219,109 +233,125 @@ namespace ArchoStorage.Integration
         // Safe fallback for unit test / non-loaded environments.
       }
 
-      return AppDomain.CurrentDomain.GetAssemblies().Any(a =>
+      Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
+      for (int i = 0; i < assemblies.Length; i++)
       {
-        string? name = a.GetName().Name;
-        return name != null && SidearmAssemblyNames.Any(n =>
-          string.Equals(name, n, StringComparison.OrdinalIgnoreCase));
-      });
+        string? name = assemblies[i].GetName().Name;
+        if (name != null && ContainsOrdinalIgnoreCase(SidearmAssemblyNames, name))
+        {
+          return true;
+        }
+      }
+
+      return false;
     }
 
-    private static MethodInfo? FindEquipSpecificWeapon(Assembly asm)
+    private static Action<Pawn, ThingWithComps>? FindAndCompileEquipDelegate(Assembly asm)
     {
-      string[] candidateTypeNames =
+      const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+      for (int t = 0; t < EquipTypeNames.Length; t++)
       {
-        "PeteTimesSix.SimpleSidearms.Utilities.WeaponAssingment",
-        "PeteTimesSix.SimpleSidearms.Utilities.WeaponAssignment",
-        "Dreadarm.SimpleSidearms.Utilities.WeaponAssingment",
-        "Dreadarm.SimpleSidearms.Utilities.WeaponAssignment",
-        "Dreadarm.SimpleSidearms.Api.V1.SidearmsApi",
-        "Dreadarm.SimpleSidearms.Api.V1.SimpleSidearmsApi"
-      };
-
-      foreach (string typeName in candidateTypeNames)
-      {
-        Type? type = asm.GetType(typeName, throwOnError: false);
+        Type? type = asm.GetType(EquipTypeNames[t], throwOnError: false);
         if (type == null)
         {
           continue;
         }
 
-        MethodInfo? method = type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
-          .FirstOrDefault(m =>
-            string.Equals(m.Name, "equipSpecificWeapon", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(m.Name, "EquipSidearm", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(m.Name, "TryEquipSidearm", StringComparison.OrdinalIgnoreCase));
-        if (method != null)
+        MethodInfo[] methods = type.GetMethods(flags);
+        for (int m = 0; m < methods.Length; m++)
         {
-          return method;
+          if (!ContainsOrdinalIgnoreCase(EquipMethodNames, methods[m].Name))
+          {
+            continue;
+          }
+
+          Action<Pawn, ThingWithComps>? compiled =
+            SidearmDelegateCompiler.TryCompileEquipWeapon<Pawn, ThingWithComps>(methods[m]);
+          if (compiled != null)
+          {
+            return compiled;
+          }
         }
       }
 
       return null;
     }
 
-    private static (MethodInfo? GetComp, MethodInfo? InformAdded) FindMemoryCompMethods(Assembly asm)
+    private static Action<Pawn, ThingWithComps>? FindAndCompileMemoryInformDelegate(Assembly asm)
     {
-      string[] candidateTypeNames =
-      {
-        "SimpleSidearms.rimworld.CompSidearmMemory",
-        "PeteTimesSix.SimpleSidearms.CompSidearmMemory",
-        "Dreadarm.SimpleSidearms.Rimworld.CompSidearmMemory",
-        "Dreadarm.SimpleSidearms.CompSidearmMemory"
-      };
+      const BindingFlags staticFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+      const BindingFlags instanceFlags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
 
-      foreach (string typeName in candidateTypeNames)
+      for (int t = 0; t < MemoryCompTypeNames.Length; t++)
       {
-        Type? type = asm.GetType(typeName, throwOnError: false);
+        Type? type = asm.GetType(MemoryCompTypeNames[t], throwOnError: false);
         if (type == null)
         {
           continue;
         }
 
-        MethodInfo? getComp = type.GetMethod(
-          "GetMemoryCompForPawn",
-          BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static);
-        MethodInfo? informAdded = type.GetMethod(
-          "InformOfAddedSidearm",
-          BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
-        if (getComp != null && informAdded != null)
+        MethodInfo? getComp = type.GetMethod("GetMemoryCompForPawn", staticFlags);
+        MethodInfo? informAdded = type.GetMethod("InformOfAddedSidearm", instanceFlags);
+        Action<Pawn, ThingWithComps>? compiled =
+          SidearmDelegateCompiler.TryCompileMemoryInform<Pawn, ThingWithComps>(getComp, informAdded);
+        if (compiled != null)
         {
-          return (getComp, informAdded);
-        }
-      }
-
-      return (null, null);
-    }
-
-    private static MethodInfo? FindCanCarryMethod(Assembly asm)
-    {
-      string[] candidateTypeNames =
-      {
-        "PeteTimesSix.SimpleSidearms.Utilities.StatCalculator",
-        "Dreadarm.SimpleSidearms.Utilities.StatCalculator",
-        "Dreadarm.SimpleSidearms.Api.V1.SidearmsApi"
-      };
-
-      foreach (string typeName in candidateTypeNames)
-      {
-        Type? type = asm.GetType(typeName, throwOnError: false);
-        if (type == null)
-        {
-          continue;
-        }
-
-        MethodInfo? method = type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static)
-          .FirstOrDefault(m =>
-            string.Equals(m.Name, "CanCarrySidearm", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(m.Name, "canCarrySidearm", StringComparison.OrdinalIgnoreCase));
-        if (method != null)
-        {
-          return method;
+          return compiled;
         }
       }
 
       return null;
+    }
+
+    private static Func<Pawn, ThingWithComps, bool>? FindAndCompileCanCarryDelegate(Assembly asm)
+    {
+      const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
+      for (int t = 0; t < CanCarryTypeNames.Length; t++)
+      {
+        Type? type = asm.GetType(CanCarryTypeNames[t], throwOnError: false);
+        if (type == null)
+        {
+          continue;
+        }
+
+        MethodInfo[] methods = type.GetMethods(flags);
+        for (int m = 0; m < methods.Length; m++)
+        {
+          if (!ContainsOrdinalIgnoreCase(CanCarryMethodNames, methods[m].Name))
+          {
+            continue;
+          }
+
+          Func<Pawn, ThingWithComps, bool>? compiled =
+            SidearmDelegateCompiler.TryCompileCanCarry<Pawn, ThingWithComps, ThingDef>(
+              methods[m],
+              static weaponParam => Expression.Field(weaponParam, nameof(Thing.def)));
+          if (compiled != null)
+          {
+            return compiled;
+          }
+        }
+      }
+
+      return null;
+    }
+
+    private static bool ContainsOrdinalIgnoreCase(string[] candidates, string? value)
+    {
+      if (value == null)
+      {
+        return false;
+      }
+
+      for (int i = 0; i < candidates.Length; i++)
+      {
+        if (string.Equals(candidates[i], value, StringComparison.OrdinalIgnoreCase))
+        {
+          return true;
+        }
+      }
+
+      return false;
     }
   }
 }

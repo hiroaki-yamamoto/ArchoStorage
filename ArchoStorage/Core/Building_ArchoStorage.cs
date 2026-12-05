@@ -1,5 +1,3 @@
-using System;
-using System.Collections.Generic;
 using System.Text;
 using ArchoStorage.Domain;
 using ArchoStorage.UI;
@@ -20,7 +18,6 @@ namespace ArchoStorage.Core
   {
     private const int PowerEvalIntervalTicks = 120;
     private const int PerishableTickInterval = 250;
-    private const int MaxCellsPerBuilding = 4;
 
     /// <summary>
     /// Per-cell item count limit exposed to vanilla <see cref="GridsUtility.GetMaxItemsAllowedInCell"/>.
@@ -35,22 +32,23 @@ namespace ArchoStorage.Core
     /// </summary>
     internal const int SafeSpaceRemaining = 4096;
 
-    private static Graphic? _offGraphic;
-    private static Graphic? _onGraphic;
-    private static Texture2D? _checkContentsIcon;
-    private static Texture2D? _wealthCountIcon;
-    private static Texture2D? _refrigerationIcon;
+    private static readonly object AssetLoadLock = new();
+    private static volatile Graphic? _offGraphic;
+    private static volatile Graphic? _onGraphic;
+    private static volatile Texture2D? _checkContentsIcon;
+    private static volatile Texture2D? _wealthCountIcon;
+    private static volatile Texture2D? _refrigerationIcon;
 
     // Preserved for legacy save migration and Uninstall/Reinstall (MinifiedThing) stashing.
     private ThingOwner<Thing> _innerContainer;
     private readonly StorageCatalog<Thing> _catalog;
     private readonly RefrigerationController _refrigeration = new();
 
-    private bool _wealthCountEnabled = true;
-    private bool _forbidOnRetrieveEnabled = true;
+    private volatile bool _wealthCountEnabled = true;
+    private volatile bool _forbidOnRetrieveEnabled = true;
     private int _lastRotProcessedTick;
-    private bool _reconcilingInternalContainer;
-    private bool _reconcilingMapCells;
+    private int _reconcilingInternalContainerDepth;
+    private int _reconcilingMapCellsDepth;
 
     /// <summary>
     /// Initializes a new <see cref="Building_ArchoStorage"/>.
@@ -63,6 +61,9 @@ namespace ArchoStorage.Core
       };
       _catalog = new StorageCatalog<Thing>(RimWorldItemAdapter.Instance);
     }
+
+    private bool IsReconcilingMapCells => Volatile.Read(ref _reconcilingMapCellsDepth) > 0;
+    private bool IsReconcilingInternalContainer => Volatile.Read(ref _reconcilingInternalContainerDepth) > 0;
 
     /// <summary>Indexed catalog of all stored items.</summary>
     public StorageCatalog<Thing> Catalog => _catalog;
@@ -145,7 +146,7 @@ namespace ArchoStorage.Core
     /// <summary>Checks whether <paramref name="t"/> is accepted by this storage core.</summary>
     public new bool Accepts(Thing t)
     {
-      if (t == null || t.Destroyed || t == this || t is Building_ArchoStorage || t.def.category != ThingCategory.Item)
+      if (!ArchoStorageCellLayout.IsStorableCandidate(this, t))
       {
         return false;
       }
@@ -171,20 +172,11 @@ namespace ArchoStorage.Core
         {
           ProcessStashedPerishableDelta(now - _lastRotProcessedTick);
         }
+
         _lastRotProcessedTick = now;
       }
 
-      // Migrate legacy innerContainer items (or restore items stashed during Uninstall) onto the 4 map cells.
-      if (_innerContainer.Count > 0)
-      {
-        DeployInnerContainerToMapCells(map);
-      }
-
-      ReconcileStateFromMapCells(map);
-
-      EvaluateRefrigerationAndPower(forceRefreshGraphic: true);
-      TryForceWealthRecount(map);
-      map.resourceCounter?.UpdateResourceCounts();
+      SynchronizeSpawnedState(map);
     }
 
     /// <summary>
@@ -198,15 +190,7 @@ namespace ArchoStorage.Core
         return;
       }
 
-      if (_innerContainer.Count > 0)
-      {
-        DeployInnerContainerToMapCells(Map);
-      }
-
-      ReconcileStateFromMapCells(Map);
-      EvaluateRefrigerationAndPower(forceRefreshGraphic: true);
-      TryForceWealthRecount(Map);
-      Map.resourceCounter?.UpdateResourceCounts();
+      SynchronizeSpawnedState(Map);
     }
 
     /// <inheritdoc />
@@ -228,8 +212,7 @@ namespace ArchoStorage.Core
       UpdatePowerOutput();
 
       base.DeSpawn(mode);
-      TryForceWealthRecount(previousMap);
-      previousMap?.resourceCounter?.UpdateResourceCounts();
+      NotifyMapAccountingChanged(previousMap);
     }
 
     /// <inheritdoc />
@@ -251,8 +234,7 @@ namespace ArchoStorage.Core
 
       MapComponent_ArchoStorageRegistry.GetForMap(previousMap)?.Unregister(this);
       base.Destroy(mode);
-      TryForceWealthRecount(previousMap);
-      previousMap?.resourceCounter?.UpdateResourceCounts();
+      NotifyMapAccountingChanged(previousMap);
     }
 
     /// <inheritdoc />
@@ -260,11 +242,7 @@ namespace ArchoStorage.Core
     {
       base.Notify_ReceivedThing(newItem);
 
-      if (_reconcilingMapCells
-        || newItem == null
-        || newItem.Destroyed
-        || newItem is Building_ArchoStorage
-        || newItem.def.category != ThingCategory.Item)
+      if (IsReconcilingMapCells || !ArchoStorageCellLayout.IsStorableCandidate(this, newItem))
       {
         return;
       }
@@ -277,7 +255,7 @@ namespace ArchoStorage.Core
     {
       base.Notify_LostThing(newItem);
 
-      if (_reconcilingMapCells || newItem == null || newItem.def.category != ThingCategory.Item)
+      if (IsReconcilingMapCells || newItem == null || newItem.def.category != ThingCategory.Item)
       {
         return;
       }
@@ -290,7 +268,6 @@ namespace ArchoStorage.Core
       }
       else
       {
-        UpdatePowerOutput();
         TryForceWealthRecount(Map);
       }
     }
@@ -302,10 +279,7 @@ namespace ArchoStorage.Core
     /// </summary>
     public void IngestThing(Thing newItem)
     {
-      if (newItem == null
-        || newItem.Destroyed
-        || newItem is Building_ArchoStorage
-        || newItem.def.category != ThingCategory.Item)
+      if (!ArchoStorageCellLayout.IsStorableCandidate(this, newItem))
       {
         return;
       }
@@ -313,33 +287,11 @@ namespace ArchoStorage.Core
       Map? map = Map;
       if (!Spawned || map == null)
       {
-        if (newItem.ParentHolder != this && !_innerContainer.Contains(newItem))
-        {
-          if (newItem.Spawned)
-          {
-            newItem.DeSpawn(DestroyMode.Vanish);
-          }
-          else if (newItem.holdingOwner != null)
-          {
-            newItem.holdingOwner.Remove(newItem);
-          }
-
-          _reconcilingInternalContainer = true;
-          try
-          {
-            _innerContainer.TryAdd(newItem, canMergeWithExistingStacks: false);
-          }
-          finally
-          {
-            _reconcilingInternalContainer = false;
-          }
-          _catalog.Add(newItem, ItemGroupKeyFactory.Create(newItem), ItemGroupKeyFactory.IsPerishable(newItem));
-        }
+        StashThingIntoInnerContainer(newItem);
         return;
       }
 
-      _reconcilingMapCells = true;
-      try
+      using (EnterReconcile(mapCells: true, internalContainer: false))
       {
         if (newItem.holdingOwner != null && !newItem.Spawned)
         {
@@ -348,17 +300,11 @@ namespace ArchoStorage.Core
 
         ItemGroupKey key = ItemGroupKeyFactory.Create(newItem);
         bool isPerishable = ItemGroupKeyFactory.IsPerishable(newItem);
-        PlaceOrMergeOnCellsUnlocked(newItem, key, isPerishable, map);
+        ArchoStorageCellLayout.PlaceOrMergeOnCells(this, _catalog, newItem, key, isPerishable, map);
         _catalog.SyncBucketFromLiveItems(key);
       }
-      finally
-      {
-        _reconcilingMapCells = false;
-      }
 
-      UpdatePowerOutput();
-      TryForceWealthRecount(map);
-      map.resourceCounter?.UpdateResourceCounts();
+      NotifyMapAccountingChanged(map);
     }
 
     /// <summary>
@@ -372,22 +318,13 @@ namespace ArchoStorage.Core
       bool allowReserved = false)
     {
       IReadOnlyList<Thing> extracted;
-      _reconcilingMapCells = true;
-      _reconcilingInternalContainer = true;
-      try
+      using (EnterReconcile(mapCells: true, internalContainer: true))
       {
         extracted = _catalog.Extract(key, requestedQuantity, releaseJobId, allowReserved);
         DetachExtractedThings(extracted);
       }
-      finally
-      {
-        _reconcilingInternalContainer = false;
-        _reconcilingMapCells = false;
-      }
 
-      UpdatePowerOutput();
-      TryForceWealthRecount(Map);
-      Map?.resourceCounter?.UpdateResourceCounts();
+      NotifyMapAccountingChanged(Map);
       return extracted;
     }
 
@@ -404,22 +341,13 @@ namespace ArchoStorage.Core
 
       ItemGroupKey key = ItemGroupKeyFactory.Create(sourceThing);
       IReadOnlyList<Thing> extracted;
-      _reconcilingMapCells = true;
-      _reconcilingInternalContainer = true;
-      try
+      using (EnterReconcile(mapCells: true, internalContainer: true))
       {
         extracted = _catalog.ExtractForTrade(sourceThing, key, requestedQuantity);
         DetachExtractedThings(extracted);
       }
-      finally
-      {
-        _reconcilingInternalContainer = false;
-        _reconcilingMapCells = false;
-      }
 
-      UpdatePowerOutput();
-      TryForceWealthRecount(Map);
-      Map?.resourceCounter?.UpdateResourceCounts();
+      NotifyMapAccountingChanged(Map);
       return extracted;
     }
 
@@ -471,7 +399,7 @@ namespace ArchoStorage.Core
       Map map = Map;
       CellRect ownRect = this.OccupiedRect();
       MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.GetForMap(map);
-      IntVec3 dropAnchor = FindAdjacentOutsideCell(ownRect, map, registry) ?? Position;
+      IntVec3 dropAnchor = ArchoStorageCellLayout.FindAdjacentOutsideCell(this, ownRect, map, registry) ?? Position;
 
       bool IsValidDropCell(IntVec3 c) =>
         !ownRect.Contains(c) && (registry == null || registry.TryGetStorageAtCell(c) == null);
@@ -509,55 +437,6 @@ namespace ArchoStorage.Core
     }
 
     /// <summary>
-    /// Collects stored item instances matching <paramref name="bucketPredicate"/>
-    /// across all buckets (emitting all instances for non-stackables).
-    /// </summary>
-    internal void CollectItems(
-      Func<Thing, bool>? bucketPredicate,
-      bool excludePlayerForbidden,
-      bool respectReservations,
-      List<Thing> output)
-    {
-      if (output == null)
-      {
-        return;
-      }
-
-      IReadOnlyList<StorageBucketItems<Thing>> buckets = _catalog.GetBucketsWithItems(respectReservations);
-      for (int i = 0; i < buckets.Count; i++)
-      {
-        StorageBucketItems<Thing> bucket = buckets[i];
-        Thing rep = bucket.Representative;
-        if (rep == null || rep.Destroyed)
-        {
-          continue;
-        }
-
-        if (bucketPredicate != null && !bucketPredicate(rep))
-        {
-          continue;
-        }
-
-        IReadOnlyList<Thing> items = bucket.Items;
-        for (int j = 0; j < items.Count; j++)
-        {
-          Thing item = items[j];
-          if (item == null || item.Destroyed)
-          {
-            continue;
-          }
-
-          if (excludePlayerForbidden && item.IsForbidden(Faction.OfPlayer))
-          {
-            continue;
-          }
-
-          output.Add(item);
-        }
-      }
-    }
-
-    /// <summary>
     /// Finds an available replacement item matching <paramref name="key"/> on this storage's cells.
     /// </summary>
     internal Thing? FindAvailableItemForJob(ItemGroupKey key)
@@ -576,16 +455,10 @@ namespace ArchoStorage.Core
     }
 
     /// <inheritdoc />
-    public void Notify_ItemAdded(Thing item)
-    {
-      NotifyInternalThingMutated(item);
-    }
+    public void Notify_ItemAdded(Thing item) => NotifyInternalThingMutated(item);
 
     /// <inheritdoc />
-    public void Notify_ItemRemoved(Thing item)
-    {
-      NotifyInternalThingMutated(item);
-    }
+    public void Notify_ItemRemoved(Thing item) => NotifyInternalThingMutated(item);
 
     /// <summary>
     /// Synchronizes <see cref="Catalog"/> when an item residing on this building's cells
@@ -594,7 +467,7 @@ namespace ArchoStorage.Core
     /// </summary>
     internal void NotifyMapItemStackMutated(Thing item)
     {
-      if (_reconcilingMapCells || item == null)
+      if (IsReconcilingMapCells || item == null)
       {
         return;
       }
@@ -606,7 +479,6 @@ namespace ArchoStorage.Core
       }
       else
       {
-        UpdatePowerOutput();
         TryForceWealthRecount(Map);
       }
     }
@@ -617,7 +489,7 @@ namespace ArchoStorage.Core
     /// </summary>
     internal void NotifyInternalThingMutated(Thing item)
     {
-      if (_reconcilingInternalContainer || _reconcilingMapCells || item == null)
+      if (IsReconcilingInternalContainer || IsReconcilingMapCells || item == null)
       {
         return;
       }
@@ -629,9 +501,7 @@ namespace ArchoStorage.Core
       }
 
       RebuildCatalogFromInnerContainer();
-      UpdatePowerOutput();
-      TryForceWealthRecount(Map);
-      Map?.resourceCounter?.UpdateResourceCounts();
+      NotifyMapAccountingChanged(Map);
     }
 
     /// <inheritdoc />
@@ -666,7 +536,10 @@ namespace ArchoStorage.Core
     {
       base.ExposeData();
       Scribe_Deep.Look(ref _innerContainer, "innerContainer", this);
-      Scribe_Values.Look(ref _wealthCountEnabled, "wealthCountEnabled", true);
+
+      bool wealthCount = _wealthCountEnabled;
+      Scribe_Values.Look(ref wealthCount, "wealthCountEnabled", true);
+      _wealthCountEnabled = wealthCount;
 
       bool refrigSwitch = _refrigeration.SwitchEnabled;
       Scribe_Values.Look(ref refrigSwitch, "refrigerationEnabled", true);
@@ -676,7 +549,10 @@ namespace ArchoStorage.Core
       Scribe_Values.Look(ref isRefrig, "isRefrigerating", true);
       _refrigeration.IsRefrigerating = isRefrig;
 
-      Scribe_Values.Look(ref _forbidOnRetrieveEnabled, "forbidOnRetrieveEnabled", true);
+      bool forbidOnRetrieve = _forbidOnRetrieveEnabled;
+      Scribe_Values.Look(ref forbidOnRetrieve, "forbidOnRetrieveEnabled", true);
+      _forbidOnRetrieveEnabled = forbidOnRetrieve;
+
       Scribe_Values.Look(ref _lastRotProcessedTick, "lastRotProcessedTick", 0);
 
       if (Scribe.mode == LoadSaveMode.PostLoadInit)
@@ -731,12 +607,12 @@ namespace ArchoStorage.Core
       else if (IsRefrigerating)
       {
         sb.Append("ArchoStorage_InspectRefrigActive".Translate(
-          _refrigeration.GetRequiredWatts(_catalog.TotalItemCount).ToString("N0")));
+          _refrigeration.GetRequiredWatts().ToString("N0")));
       }
       else
       {
         sb.Append("ArchoStorage_InspectRefrigSuspended".Translate(
-          _refrigeration.GetRequiredWatts(_catalog.TotalItemCount).ToString("N0")));
+          _refrigeration.GetRequiredWatts().ToString("N0")));
       }
 
       return sb.ToString();
@@ -814,6 +690,43 @@ namespace ArchoStorage.Core
       };
     }
 
+    private void SynchronizeSpawnedState(Map map)
+    {
+      // Migrate legacy innerContainer items (or restore items stashed during Uninstall) onto the 4 map cells.
+      if (_innerContainer.Count > 0)
+      {
+        DeployInnerContainerToMapCells(map);
+      }
+
+      ReconcileStateFromMapCells(map);
+      EvaluateRefrigerationAndPower(forceRefreshGraphic: true);
+      NotifyMapAccountingChanged(map);
+    }
+
+    private void StashThingIntoInnerContainer(Thing newItem)
+    {
+      if (newItem.ParentHolder == this || _innerContainer.Contains(newItem))
+      {
+        return;
+      }
+
+      if (newItem.Spawned)
+      {
+        newItem.DeSpawn(DestroyMode.Vanish);
+      }
+      else if (newItem.holdingOwner != null)
+      {
+        newItem.holdingOwner.Remove(newItem);
+      }
+
+      using (EnterReconcile(mapCells: false, internalContainer: true))
+      {
+        _innerContainer.TryAdd(newItem, canMergeWithExistingStacks: false);
+      }
+
+      _catalog.Add(newItem, ItemGroupKeyFactory.Create(newItem), ItemGroupKeyFactory.IsPerishable(newItem));
+    }
+
     private void DeployInnerContainerToMapCells(Map map)
     {
       if (_innerContainer.Count == 0 || map == null)
@@ -821,9 +734,7 @@ namespace ArchoStorage.Core
         return;
       }
 
-      _reconcilingMapCells = true;
-      _reconcilingInternalContainer = true;
-      try
+      using (EnterReconcile(mapCells: true, internalContainer: true))
       {
         var items = new List<Thing>(_innerContainer.Count);
         for (int i = 0; i < _innerContainer.Count; i++)
@@ -847,13 +758,8 @@ namespace ArchoStorage.Core
 
           ItemGroupKey key = ItemGroupKeyFactory.Create(item);
           bool isPerishable = ItemGroupKeyFactory.IsPerishable(item);
-          PlaceOrMergeOnCellsUnlocked(item, key, isPerishable, map);
+          ArchoStorageCellLayout.PlaceOrMergeOnCells(this, _catalog, item, key, isPerishable, map);
         }
-      }
-      finally
-      {
-        _reconcilingInternalContainer = false;
-        _reconcilingMapCells = false;
       }
     }
 
@@ -864,11 +770,9 @@ namespace ArchoStorage.Core
         return;
       }
 
-      _reconcilingMapCells = true;
-      _reconcilingInternalContainer = true;
-      try
+      using (EnterReconcile(mapCells: true, internalContainer: true))
       {
-        List<Thing> cellItems = CollectAllItemsOnCells(map);
+        List<Thing> cellItems = ArchoStorageCellLayout.CollectAllItemsOnCells(this, map);
         for (int i = 0; i < cellItems.Count; i++)
         {
           Thing item = cellItems[i];
@@ -887,11 +791,6 @@ namespace ArchoStorage.Core
 
         RebuildCatalogFromInnerContainer();
       }
-      finally
-      {
-        _reconcilingInternalContainer = false;
-        _reconcilingMapCells = false;
-      }
     }
 
     private void ReconcileStateFromMapCells(Map? map)
@@ -901,273 +800,10 @@ namespace ArchoStorage.Core
         return;
       }
 
-      _reconcilingMapCells = true;
-      try
+      using (EnterReconcile(mapCells: true, internalContainer: false))
       {
-        List<IntVec3> cells = GetStorageCells(map);
-        if (cells.Count == 0)
-        {
-          _catalog.Clear();
-          return;
-        }
-
-        List<Thing> allCellItems = CollectAllItemsOnCells(map);
-        var entries = new List<(Thing Item, ItemGroupKey Key, bool IsPerishable)>(allCellItems.Count);
-        var perKeyCellStacks = new Dictionary<ItemGroupKey, Thing?[]>();
-
-        for (int i = 0; i < allCellItems.Count; i++)
-        {
-          Thing item = allCellItems[i];
-          if (item == null || item.Destroyed || item.stackCount <= 0)
-          {
-            continue;
-          }
-
-          ItemGroupKey key = ItemGroupKeyFactory.Create(item);
-          bool isPerishable = ItemGroupKeyFactory.IsPerishable(item);
-
-          if (item.def.stackLimit <= 1)
-          {
-            HideItemVisualsOnMap(item, map);
-            entries.Add((item, key, isPerishable));
-            continue;
-          }
-
-          if (!perKeyCellStacks.TryGetValue(key, out Thing?[]? slots))
-          {
-            slots = new Thing?[cells.Count];
-            perKeyCellStacks.Add(key, slots);
-          }
-
-          int cellIdx = FindCellIndex(cells, item.Position);
-          if (cellIdx >= 0 && slots[cellIdx] == null)
-          {
-            slots[cellIdx] = item;
-            HideItemVisualsOnMap(item, map);
-            entries.Add((item, key, isPerishable));
-            continue;
-          }
-
-          // Duplicate stackable of same key on same cell or outside slots: find empty slot or merge.
-          int emptyIdx = FindFirstNullIndex(slots);
-          if (emptyIdx >= 0)
-          {
-            MoveThingToCell(item, cells[emptyIdx], map);
-            slots[emptyIdx] = item;
-            HideItemVisualsOnMap(item, map);
-            entries.Add((item, key, isPerishable));
-          }
-          else
-          {
-            Thing? target = FindSmallestStackable(slots, exclude: item);
-            if (target != null && target.CanStackWith(item) && target.TryAbsorbStack(item, respectStackLimit: false))
-            {
-              continue;
-            }
-
-            HideItemVisualsOnMap(item, map);
-            entries.Add((item, key, isPerishable));
-          }
-        }
-
-        // If any stackable key has an oversized stack and unoccupied cells (e.g. partial migration), split evenly across up to 4 cells.
-        foreach (KeyValuePair<ItemGroupKey, Thing?[]> kvp in perKeyCellStacks)
-        {
-          Thing?[] slots = kvp.Value;
-          int emptyCount = CountNullSlots(slots);
-          if (emptyCount == 0)
-          {
-            continue;
-          }
-
-          Thing? sole = FindSingleNonNull(slots, out int soleIdx);
-          if (sole != null && sole.stackCount > sole.def.stackLimit && sole.stackCount >= 2)
-          {
-            int[] parts = StorageCatalog<Thing>.ComputeEvenCellCounts(sole.stackCount, cells.Count);
-            if (parts.Length > 1)
-            {
-              bool isPerishable = ItemGroupKeyFactory.IsPerishable(sole);
-              int partIdx = 1;
-              for (int c = 0; c < cells.Count && partIdx < parts.Length; c++)
-              {
-                if (c == soleIdx || slots[c] != null)
-                {
-                  continue;
-                }
-
-                Thing split = sole.SplitOff(parts[partIdx++]);
-                GenSpawn.Spawn(split, cells[c], map, Rot4.North, WipeMode.Vanish);
-                HideItemVisualsOnMap(split, map);
-                slots[c] = split;
-                entries.Add((split, kvp.Key, isPerishable));
-              }
-            }
-          }
-        }
-
-        _catalog.RebuildPreservingReservations(entries, allowMerge: false);
+        ArchoStorageCellLayout.ReconcileStateFromMapCells(this, _catalog, map);
       }
-      finally
-      {
-        _reconcilingMapCells = false;
-      }
-    }
-
-    private void PlaceOrMergeOnCellsUnlocked(
-      Thing incoming,
-      ItemGroupKey key,
-      bool isPerishable,
-      Map map)
-    {
-      List<IntVec3> cells = GetStorageCells(map);
-      if (cells.Count == 0)
-      {
-        return;
-      }
-
-      if (incoming.def.stackLimit <= 1)
-      {
-        if (!incoming.Spawned || FindCellIndex(cells, incoming.Position) < 0)
-        {
-          IntVec3 targetCell = FindLeastCrowdedCell(cells, map);
-          MoveThingToCell(incoming, targetCell, map);
-        }
-
-        HideItemVisualsOnMap(incoming, map);
-        _catalog.RegisterPlacedItem(incoming, key, isPerishable);
-        return;
-      }
-
-      // Collect existing stacks of the same ItemGroupKey on our cells.
-      IReadOnlyList<Thing> existing = _catalog.GetBucketItems(key);
-      var slots = new Thing?[cells.Count];
-      int incomingSlotIdx = -1;
-
-      for (int i = 0; i < existing.Count; i++)
-      {
-        Thing ex = existing[i];
-        if (ex == null || ex.Destroyed || !ex.Spawned || ex.stackCount <= 0)
-        {
-          continue;
-        }
-
-        if (ReferenceEquals(ex, incoming))
-        {
-          incomingSlotIdx = FindCellIndex(cells, ex.Position);
-          if (incomingSlotIdx >= 0 && slots[incomingSlotIdx] == null)
-          {
-            slots[incomingSlotIdx] = ex;
-          }
-          continue;
-        }
-
-        int idx = FindCellIndex(cells, ex.Position);
-        if (idx >= 0 && slots[idx] == null)
-        {
-          slots[idx] = ex;
-        }
-      }
-
-      if (incoming.Spawned && incomingSlotIdx < 0)
-      {
-        int currentIdx = FindCellIndex(cells, incoming.Position);
-        if (currentIdx >= 0 && slots[currentIdx] == null)
-        {
-          if (incoming.stackCount > incoming.def.stackLimit && CountNullSlots(slots) > 1)
-          {
-            DistributeLargeStackIntoEmptySlots(incoming, key, isPerishable, cells, slots, currentIdx, map);
-            return;
-          }
-
-          HideItemVisualsOnMap(incoming, map);
-          _catalog.RegisterPlacedItem(incoming, key, isPerishable);
-          return;
-        }
-      }
-
-      // Incoming is either unspawned or landed on a cell already occupied by the same ItemGroupKey.
-      int emptyIdx = FindFirstNullIndex(slots);
-      if (emptyIdx >= 0)
-      {
-        if (incoming.stackCount > incoming.def.stackLimit && CountNullSlots(slots) > 1)
-        {
-          DistributeLargeStackIntoEmptySlots(incoming, key, isPerishable, cells, slots, occupiedSlotIdx: -1, map);
-          return;
-        }
-
-        MoveThingToCell(incoming, cells[emptyIdx], map);
-        HideItemVisualsOnMap(incoming, map);
-        _catalog.RegisterPlacedItem(incoming, key, isPerishable);
-        return;
-      }
-
-      // All 4 cells already hold a stack of this key: absorb into the smallest stack beyond stackLimit.
-      Thing? smallest = FindSmallestStackable(slots, exclude: incoming);
-      if (smallest != null && smallest.CanStackWith(incoming) && smallest.TryAbsorbStack(incoming, respectStackLimit: false))
-      {
-        HideItemVisualsOnMap(smallest, map);
-        return;
-      }
-
-      // Fallback if external comps disallow stacking: keep on cell.
-      if (!incoming.Spawned || FindCellIndex(cells, incoming.Position) < 0)
-      {
-        MoveThingToCell(incoming, cells[0], map);
-      }
-
-      HideItemVisualsOnMap(incoming, map);
-      _catalog.RegisterPlacedItem(incoming, key, isPerishable);
-    }
-
-    private void DistributeLargeStackIntoEmptySlots(
-      Thing largeStack,
-      ItemGroupKey key,
-      bool isPerishable,
-      List<IntVec3> cells,
-      Thing?[] slots,
-      int occupiedSlotIdx,
-      Map map)
-    {
-      var emptyCellIndices = new List<int>(cells.Count);
-      if (occupiedSlotIdx >= 0)
-      {
-        emptyCellIndices.Add(occupiedSlotIdx);
-      }
-
-      for (int i = 0; i < slots.Length; i++)
-      {
-        if (i != occupiedSlotIdx && slots[i] == null)
-        {
-          emptyCellIndices.Add(i);
-        }
-      }
-
-      if (emptyCellIndices.Count <= 1)
-      {
-        IntVec3 dest = emptyCellIndices.Count == 1 ? cells[emptyCellIndices[0]] : cells[0];
-        MoveThingToCell(largeStack, dest, map);
-        HideItemVisualsOnMap(largeStack, map);
-        _catalog.RegisterPlacedItem(largeStack, key, isPerishable);
-        return;
-      }
-
-      int[] parts = StorageCatalog<Thing>.ComputeEvenCellCounts(largeStack.stackCount, emptyCellIndices.Count);
-      IntVec3 primaryCell = cells[emptyCellIndices[0]];
-      if (!largeStack.Spawned || largeStack.Position != primaryCell)
-      {
-        MoveThingToCell(largeStack, primaryCell, map);
-      }
-
-      for (int i = 1; i < parts.Length; i++)
-      {
-        Thing chunk = largeStack.SplitOff(parts[i]);
-        GenSpawn.Spawn(chunk, cells[emptyCellIndices[i]], map, Rot4.North, WipeMode.Vanish);
-        HideItemVisualsOnMap(chunk, map);
-        _catalog.RegisterPlacedItem(chunk, key, isPerishable);
-      }
-
-      HideItemVisualsOnMap(largeStack, map);
-      _catalog.RegisterPlacedItem(largeStack, key, isPerishable);
     }
 
     private void DetachExtractedThings(IReadOnlyList<Thing> extracted)
@@ -1193,13 +829,11 @@ namespace ArchoStorage.Core
 
     private void DestroyAllStoredItems(Map? map)
     {
-      _reconcilingMapCells = true;
-      _reconcilingInternalContainer = true;
-      try
+      using (EnterReconcile(mapCells: true, internalContainer: true))
       {
         if (map != null)
         {
-          List<Thing> cellItems = CollectAllItemsOnCells(map);
+          List<Thing> cellItems = ArchoStorageCellLayout.CollectAllItemsOnCells(this, map);
           for (int i = 0; i < cellItems.Count; i++)
           {
             Thing item = cellItems[i];
@@ -1213,18 +847,11 @@ namespace ArchoStorage.Core
         _innerContainer.ClearAndDestroyContents(DestroyMode.Vanish);
         _catalog.Clear();
       }
-      finally
-      {
-        _reconcilingInternalContainer = false;
-        _reconcilingMapCells = false;
-      }
     }
 
     private void DropAllStoredItemsClamped(IntVec3 pos, Map map)
     {
-      _reconcilingMapCells = true;
-      _reconcilingInternalContainer = true;
-      try
+      using (EnterReconcile(mapCells: true, internalContainer: true))
       {
         MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.GetForMap(map);
         bool IsNotOtherStorageCell(IntVec3 c)
@@ -1240,18 +867,11 @@ namespace ArchoStorage.Core
             snapshots[i].Key,
             snapshots[i].TotalCount,
             allowReserved: true);
+          DetachExtractedThings(stacks);
+
           for (int j = 0; j < stacks.Count; j++)
           {
             Thing stack = stacks[j];
-            if (stack.Spawned)
-            {
-              stack.DeSpawn(DestroyMode.Vanish);
-            }
-            else if (stack.holdingOwner == _innerContainer)
-            {
-              _innerContainer.Remove(stack);
-            }
-
             if (!GenPlace.TryPlaceThing(
               stack,
               pos,
@@ -1266,11 +886,6 @@ namespace ArchoStorage.Core
 
         _innerContainer.TryDropAll(pos, map, ThingPlaceMode.Near);
         _catalog.Clear();
-      }
-      finally
-      {
-        _reconcilingInternalContainer = false;
-        _reconcilingMapCells = false;
       }
     }
 
@@ -1292,24 +907,21 @@ namespace ArchoStorage.Core
             {
               changed = true;
             }
+
             continue;
           }
 
           ItemGroupKey newKey = ItemGroupKeyFactory.Create(item);
-          if (!newKey.Equals(key))
+          if (!newKey.Equals(key) && _catalog.RemoveExactItem(item, key))
           {
-            if (_catalog.RemoveExactItem(item, key))
-            {
-              _catalog.RegisterPlacedItem(item, newKey, ItemGroupKeyFactory.IsPerishable(item));
-              changed = true;
-            }
+            _catalog.RegisterPlacedItem(item, newKey, ItemGroupKeyFactory.IsPerishable(item));
+            changed = true;
           }
         }
       }
 
       if (changed)
       {
-        UpdatePowerOutput();
         TryForceWealthRecount(Map);
       }
     }
@@ -1375,22 +987,18 @@ namespace ArchoStorage.Core
 
     private void RemoveSpoiledStashedItem(Thing item, ItemGroupKey key)
     {
-      _reconcilingInternalContainer = true;
-      try
+      using (EnterReconcile(mapCells: false, internalContainer: true))
       {
         _catalog.RemoveExactItem(item, key);
         if (_innerContainer.Contains(item))
         {
           _innerContainer.Remove(item);
         }
+
         if (!item.Destroyed)
         {
           item.Destroy(DestroyMode.Vanish);
         }
-      }
-      finally
-      {
-        _reconcilingInternalContainer = false;
       }
     }
 
@@ -1425,221 +1033,10 @@ namespace ArchoStorage.Core
       _catalog.RebuildPreservingReservations(entries, allowMerge: true);
     }
 
-    private List<IntVec3> GetStorageCells(Map map)
-    {
-      var cells = new List<IntVec3>(MaxCellsPerBuilding);
-      foreach (IntVec3 cell in this.OccupiedRect())
-      {
-        if (cell.InBounds(map))
-        {
-          cells.Add(cell);
-        }
-      }
-
-      return cells;
-    }
-
-    private List<Thing> CollectAllItemsOnCells(Map map)
-    {
-      var items = new List<Thing>();
-      foreach (IntVec3 cell in this.OccupiedRect())
-      {
-        if (!cell.InBounds(map))
-        {
-          continue;
-        }
-
-        List<Thing> thingsAt = map.thingGrid.ThingsListAt(cell);
-        for (int i = 0; i < thingsAt.Count; i++)
-        {
-          Thing t = thingsAt[i];
-          if (t != null && !t.Destroyed && t != this && t.def.category == ThingCategory.Item)
-          {
-            items.Add(t);
-          }
-        }
-      }
-
-      return items;
-    }
-
-    private static void HideItemVisualsOnMap(Thing item, Map map)
-    {
-      map.dynamicDrawManager?.DeRegisterDrawable(item);
-      map.overlayDrawer?.DisposeHandle(item);
-      map.tooltipGiverList?.Notify_ThingDespawned(item);
-      item.DirtyMapMesh(map);
-    }
-
-    private static void MoveThingToCell(Thing item, IntVec3 targetCell, Map map)
-    {
-      if (item.Spawned)
-      {
-        if (item.Position == targetCell && item.Map == map)
-        {
-          return;
-        }
-
-        item.DeSpawn(DestroyMode.Vanish);
-      }
-
-      GenSpawn.Spawn(item, targetCell, map, Rot4.North, WipeMode.Vanish);
-    }
-
-    private static IntVec3 FindLeastCrowdedCell(List<IntVec3> cells, Map map)
-    {
-      IntVec3 best = cells[0];
-      int bestCount = int.MaxValue;
-      for (int i = 0; i < cells.Count; i++)
-      {
-        int count = map.thingGrid.ThingsListAt(cells[i]).Count;
-        if (count < bestCount)
-        {
-          bestCount = count;
-          best = cells[i];
-        }
-      }
-
-      return best;
-    }
-
-    private static int FindCellIndex(List<IntVec3> cells, IntVec3 pos)
-    {
-      for (int i = 0; i < cells.Count; i++)
-      {
-        if (cells[i] == pos)
-        {
-          return i;
-        }
-      }
-
-      return -1;
-    }
-
-    private static int FindFirstNullIndex(Thing?[] slots)
-    {
-      for (int i = 0; i < slots.Length; i++)
-      {
-        if (slots[i] == null)
-        {
-          return i;
-        }
-      }
-
-      return -1;
-    }
-
-    private static int CountNullSlots(Thing?[] slots)
-    {
-      int count = 0;
-      for (int i = 0; i < slots.Length; i++)
-      {
-        if (slots[i] == null)
-        {
-          count++;
-        }
-      }
-
-      return count;
-    }
-
-    private static Thing? FindSingleNonNull(Thing?[] slots, out int index)
-    {
-      Thing? found = null;
-      index = -1;
-      for (int i = 0; i < slots.Length; i++)
-      {
-        if (slots[i] != null)
-        {
-          if (found != null)
-          {
-            index = -1;
-            return null;
-          }
-
-          found = slots[i];
-          index = i;
-        }
-      }
-
-      return found;
-    }
-
-    private static Thing? FindSmallestStackable(Thing?[] slots, Thing? exclude)
-    {
-      Thing? best = null;
-      int bestCount = int.MaxValue;
-      for (int i = 0; i < slots.Length; i++)
-      {
-        Thing? candidate = slots[i];
-        if (candidate != null && !candidate.Destroyed && !ReferenceEquals(candidate, exclude) && candidate.stackCount < bestCount)
-        {
-          bestCount = candidate.stackCount;
-          best = candidate;
-        }
-      }
-
-      return best;
-    }
-
-    private IntVec3? FindAdjacentOutsideCell(
-      CellRect ownRect,
-      Map map,
-      MapComponent_ArchoStorageRegistry? registry)
-    {
-      IntVec3? fallbackStandable = null;
-      IntVec3? fallbackWalkable = null;
-
-      foreach (IntVec3 adj in GenAdj.CellsAdjacent8Way(this))
-      {
-        if (!adj.InBounds(map) || ownRect.Contains(adj))
-        {
-          continue;
-        }
-
-        if (registry != null && registry.TryGetStorageAtCell(adj) != null)
-        {
-          continue;
-        }
-
-        if (adj.Standable(map))
-        {
-          if (adj.GetSlotGroup(map) == null)
-          {
-            return adj;
-          }
-
-          fallbackStandable ??= adj;
-        }
-        else if (fallbackWalkable == null && adj.Walkable(map))
-        {
-          fallbackWalkable = adj;
-        }
-      }
-
-      return fallbackStandable ?? fallbackWalkable;
-    }
-
     private void OpenSearchWindowForSelection()
     {
-      var selectedBuildings = new List<Building_ArchoStorage>();
-      List<object>? selected = Find.Selector?.SelectedObjects;
-      if (selected != null)
-      {
-        for (int i = 0; i < selected.Count; i++)
-        {
-          if (selected[i] is Building_ArchoStorage b && !b.Destroyed && b.Spawned)
-          {
-            selectedBuildings.Add(b);
-          }
-        }
-      }
-
-      if (selectedBuildings.Count == 0 && !Destroyed && Spawned)
-      {
-        selectedBuildings.Add(this);
-      }
-
+      List<Building_ArchoStorage> selectedBuildings =
+        ArchoStorageSelectionUtility.CollectSelectedBuildings(this, requireSpawned: true);
       if (selectedBuildings.Count > 0)
       {
         Find.WindowStack.Add(new Dialog_ArchoStorageSearch(selectedBuildings));
@@ -1653,15 +1050,11 @@ namespace ArchoStorage.Core
       bool hasNet = net != null;
       bool hasSource = net != null && net.HasActivePowerSource;
       bool compPowerOn = powerComp != null && powerComp.PowerOn;
-      float netSurplusWatts = 0f;
-
-      if (net != null)
-      {
-        netSurplusWatts = net.CurrentEnergyGainRate() / CompPower.WattsToWattDaysPerTick;
-      }
+      float netSurplusWatts = net != null
+        ? net.CurrentEnergyGainRate() / CompPower.WattsToWattDaysPerTick
+        : 0f;
 
       bool changed = _refrigeration.Evaluate(
-        _catalog.TotalItemCount,
         Spawned,
         hasNet,
         hasSource,
@@ -1685,32 +1078,49 @@ namespace ArchoStorage.Core
         return;
       }
 
-      powerComp.PowerOutput = _refrigeration.GetDesiredPowerOutput(_catalog.TotalItemCount);
+      powerComp.PowerOutput = _refrigeration.GetDesiredPowerOutput();
+    }
+
+    private ReconcileScope EnterReconcile(bool mapCells, bool internalContainer)
+    {
+      return new ReconcileScope(this, mapCells, internalContainer);
     }
 
     private static void EnsureAssetsLoaded()
     {
-      if (_offGraphic == null)
+      if (_offGraphic != null
+        && _onGraphic != null
+        && _checkContentsIcon != null
+        && _wealthCountIcon != null
+        && _refrigerationIcon != null)
       {
-        _offGraphic = GraphicDatabase.Get<Graphic_Multi>(
+        return;
+      }
+
+      lock (AssetLoadLock)
+      {
+        _offGraphic ??= GraphicDatabase.Get<Graphic_Multi>(
           "Things/Building/ArchoStorage/ArchoStorage_Off",
           ShaderDatabase.Cutout,
           new Vector2(2f, 2f),
           Color.white);
-      }
 
-      if (_onGraphic == null)
-      {
-        _onGraphic = GraphicDatabase.Get<Graphic_Multi>(
+        _onGraphic ??= GraphicDatabase.Get<Graphic_Multi>(
           "Things/Building/ArchoStorage/ArchoStorage_On",
           ShaderDatabase.Cutout,
           new Vector2(2f, 2f),
           Color.white);
-      }
 
-      _checkContentsIcon ??= ContentFinder<Texture2D>.Get("UI/Commands/CheckContents", reportFailure: false) ?? BaseContent.BadTex;
-      _wealthCountIcon ??= ContentFinder<Texture2D>.Get("UI/Commands/WealthCount", reportFailure: false) ?? BaseContent.BadTex;
-      _refrigerationIcon ??= ContentFinder<Texture2D>.Get("UI/Commands/Refrigeration", reportFailure: false) ?? BaseContent.BadTex;
+        _checkContentsIcon ??= ContentFinder<Texture2D>.Get("UI/Commands/CheckContents", reportFailure: false) ?? BaseContent.BadTex;
+        _wealthCountIcon ??= ContentFinder<Texture2D>.Get("UI/Commands/WealthCount", reportFailure: false) ?? BaseContent.BadTex;
+        _refrigerationIcon ??= ContentFinder<Texture2D>.Get("UI/Commands/Refrigeration", reportFailure: false) ?? BaseContent.BadTex;
+      }
+    }
+
+    private static void NotifyMapAccountingChanged(Map? map)
+    {
+      TryForceWealthRecount(map);
+      map?.resourceCounter?.UpdateResourceCounts();
     }
 
     private static void TryForceWealthRecount(Map? map)
@@ -1718,6 +1128,43 @@ namespace ArchoStorage.Core
       if (map?.wealthWatcher != null && Current.ProgramState == ProgramState.Playing)
       {
         map.wealthWatcher.ForceRecount(allowDuringInit: false);
+      }
+    }
+
+    private readonly struct ReconcileScope : IDisposable
+    {
+      private readonly Building_ArchoStorage _owner;
+      private readonly bool _mapCells;
+      private readonly bool _internalContainer;
+
+      public ReconcileScope(Building_ArchoStorage owner, bool mapCells, bool internalContainer)
+      {
+        _owner = owner;
+        _mapCells = mapCells;
+        _internalContainer = internalContainer;
+
+        if (_mapCells)
+        {
+          Interlocked.Increment(ref _owner._reconcilingMapCellsDepth);
+        }
+
+        if (_internalContainer)
+        {
+          Interlocked.Increment(ref _owner._reconcilingInternalContainerDepth);
+        }
+      }
+
+      public void Dispose()
+      {
+        if (_internalContainer)
+        {
+          Interlocked.Decrement(ref _owner._reconcilingInternalContainerDepth);
+        }
+
+        if (_mapCells)
+        {
+          Interlocked.Decrement(ref _owner._reconcilingMapCellsDepth);
+        }
       }
     }
   }

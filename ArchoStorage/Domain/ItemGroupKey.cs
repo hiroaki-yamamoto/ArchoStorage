@@ -1,5 +1,3 @@
-using System;
-
 namespace ArchoStorage.Domain
 {
   /// <summary>
@@ -9,6 +7,7 @@ namespace ArchoStorage.Domain
   /// </summary>
   public readonly struct ItemGroupKey : IEquatable<ItemGroupKey>
   {
+    private readonly int _hashCode;
     /// <summary>
     /// Initializes a new <see cref="ItemGroupKey"/>.
     /// </summary>
@@ -53,6 +52,20 @@ namespace ArchoStorage.Domain
       RotBucket = rotBucket;
       IngredientsSignature = ingredientsSignature;
       InnerThingDefName = innerThingDefName;
+      _hashCode = ComputeHashCode(
+        DefName,
+        StuffDefName,
+        Quality,
+        HitPoints,
+        WornByCorpse,
+        Biocoded,
+        BiocodedPawnId,
+        StyleDefName,
+        ColorArgb,
+        RotStage,
+        RotBucket,
+        IngredientsSignature,
+        InnerThingDefName);
     }
 
     /// <summary>Primary ThingDef defName.</summary>
@@ -97,7 +110,8 @@ namespace ArchoStorage.Domain
     /// <inheritdoc />
     public bool Equals(ItemGroupKey other)
     {
-      return HitPoints == other.HitPoints
+      return _hashCode == other._hashCode
+        && HitPoints == other.HitPoints
         && Quality == other.Quality
         && WornByCorpse == other.WornByCorpse
         && Biocoded == other.Biocoded
@@ -119,22 +133,37 @@ namespace ArchoStorage.Domain
     }
 
     /// <inheritdoc />
-    public override int GetHashCode()
+    public override int GetHashCode() => _hashCode;
+
+    private static int ComputeHashCode(
+      string defName,
+      string? stuffDefName,
+      int? quality,
+      int hitPoints,
+      bool wornByCorpse,
+      bool biocoded,
+      string? biocodedPawnId,
+      string? styleDefName,
+      int? colorArgb,
+      int rotStage,
+      int rotBucket,
+      string? ingredientsSignature,
+      string? innerThingDefName)
     {
       var hash = new HashCode();
-      hash.Add(DefName, StringComparer.Ordinal);
-      hash.Add(StuffDefName, StringComparer.Ordinal);
-      hash.Add(Quality);
-      hash.Add(HitPoints);
-      hash.Add(WornByCorpse);
-      hash.Add(Biocoded);
-      hash.Add(BiocodedPawnId, StringComparer.Ordinal);
-      hash.Add(StyleDefName, StringComparer.Ordinal);
-      hash.Add(ColorArgb);
-      hash.Add(RotStage);
-      hash.Add(RotBucket);
-      hash.Add(IngredientsSignature, StringComparer.Ordinal);
-      hash.Add(InnerThingDefName, StringComparer.Ordinal);
+      hash.Add(defName, StringComparer.Ordinal);
+      hash.Add(stuffDefName, StringComparer.Ordinal);
+      hash.Add(quality);
+      hash.Add(hitPoints);
+      hash.Add(wornByCorpse);
+      hash.Add(biocoded);
+      hash.Add(biocodedPawnId, StringComparer.Ordinal);
+      hash.Add(styleDefName, StringComparer.Ordinal);
+      hash.Add(colorArgb);
+      hash.Add(rotStage);
+      hash.Add(rotBucket);
+      hash.Add(ingredientsSignature, StringComparer.Ordinal);
+      hash.Add(innerThingDefName, StringComparer.Ordinal);
       return hash.ToHashCode();
     }
 

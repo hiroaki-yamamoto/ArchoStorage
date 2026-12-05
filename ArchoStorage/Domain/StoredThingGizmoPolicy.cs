@@ -1,5 +1,3 @@
-using System;
-
 namespace ArchoStorage.Domain
 {
   /// <summary>

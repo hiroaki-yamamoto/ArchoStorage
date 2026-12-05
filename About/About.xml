@@ -8,7 +8,7 @@
   <supportedVersions>
     <li>1.7</li>
   </supportedVersions>
-  <description>Adds an Ultratech, Archonexus-core-inspired 2x2 high-capacity storage unit with unlimited item containment, optional cryo-stasis refrigeration (1 W per stored item with automatic brownout protection), toggleable colony wealth contribution, and an advanced search, retrieval, and equipment UI.</description>
+  <description>Adds an Ultratech, Archonexus-core-inspired 2x2 high-capacity storage unit with unlimited item containment, optional cryo-stasis refrigeration (fixed 1,200 W with automatic brownout protection), toggleable colony wealth contribution, and an advanced search, retrieval, and equipment UI.</description>
   <modDependencies>
     <li>
       <packageId>brrainz.harmony</packageId>

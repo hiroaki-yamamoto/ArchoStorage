@@ -1,6 +1,3 @@
-using System;
-using System.Collections.Generic;
-using System.Linq;
 using ArchoStorage.Core;
 using ArchoStorage.Domain;
 using ArchoStorage.Integration;
@@ -25,27 +22,45 @@ namespace ArchoStorage.UI
         Owner = owner;
         Snapshot = snapshot;
         Thing rep = snapshot.Representative;
+        Thing inner = rep.GetInnerIfMinified();
         DisplayLabel = rep.LabelNoCount;
         SearchCorpus = string.Concat(
           DisplayLabel, " ",
-          rep.def.defName, " ",
-          rep.Stuff?.label ?? string.Empty, " ",
+          inner.def.defName, " ",
+          inner.Stuff?.label ?? string.Empty, " ",
           rep.DescriptionFlavor ?? string.Empty);
-        Categories = rep.def.thingCategories ?? new List<ThingCategoryDef>();
+        Categories = (inner.def.thingCategories != null && inner.def.thingCategories.Count > 0)
+          ? inner.def.thingCategories
+          : (IReadOnlyList<ThingCategoryDef>)(rep.def.thingCategories ?? (IReadOnlyList<ThingCategoryDef>)Array.Empty<ThingCategoryDef>());
       }
 
       public Building_ArchoStorage Owner { get; }
       public StorageBucketSnapshot<Thing> Snapshot { get; }
       public string DisplayLabel { get; }
       public string SearchCorpus { get; }
-      public List<ThingCategoryDef> Categories { get; }
+      public IReadOnlyList<ThingCategoryDef> Categories { get; }
+
+      public bool HasCategory(ThingCategoryDef category)
+      {
+        for (int i = 0; i < Categories.Count; i++)
+        {
+          if (ReferenceEquals(Categories[i], category))
+          {
+            return true;
+          }
+        }
+
+        return false;
+      }
     }
 
     private const float RowHeight = 32f;
     private const float HeaderHeight = 42f;
     private const float FooterHeight = 14f;
+    private const int RefreshIntervalTicks = 30;
 
     private readonly List<Building_ArchoStorage> _buildings;
+    private readonly ISidearmBridge _sidearmBridge;
     private readonly List<StoredEntry> _allEntries = new();
     private readonly List<StoredEntry> _filteredEntries = new();
     private readonly List<ThingCategoryDef> _availableCategories = new();
@@ -53,6 +68,8 @@ namespace ArchoStorage.UI
     private string _searchKeyword = string.Empty;
     private ThingCategoryDef? _selectedCategory;
     private StoredEntry? _selectedEntry;
+    private StoredEntry? _cachedAttrEntry;
+    private List<KeyValuePair<string, string>>? _cachedAttrRows;
     private string _quantityInput = string.Empty;
 
     private Vector2 _listScrollPos;
@@ -63,9 +80,12 @@ namespace ArchoStorage.UI
     /// <summary>
     /// Initializes a new <see cref="Dialog_ArchoStorageSearch"/> inspecting <paramref name="buildings"/>.
     /// </summary>
-    public Dialog_ArchoStorageSearch(List<Building_ArchoStorage> buildings)
+    public Dialog_ArchoStorageSearch(
+      List<Building_ArchoStorage> buildings,
+      ISidearmBridge? sidearmBridge = null)
     {
       _buildings = buildings ?? throw new ArgumentNullException(nameof(buildings));
+      _sidearmBridge = sidearmBridge ?? ReflectionSidearmBridge.Instance;
       doCloseX = true;
       doCloseButton = false;
       resizeable = true;
@@ -76,6 +96,7 @@ namespace ArchoStorage.UI
       optionalTitle = "ArchoStorage_SearchWindow_Title".Translate();
 
       RebuildEntries();
+      _lastRefreshTick = Find.TickManager?.TicksGame ?? 0;
     }
 
     /// <inheritdoc />
@@ -85,11 +106,13 @@ namespace ArchoStorage.UI
     public override void DoWindowContents(Rect inRect)
     {
       int currentTick = Find.TickManager?.TicksGame ?? 0;
-      if (_lastRefreshTick != currentTick && currentTick % 30 == 0)
+      if (_lastRefreshTick < 0
+        || currentTick - _lastRefreshTick >= RefreshIntervalTicks
+        || currentTick < _lastRefreshTick)
       {
         RebuildEntries();
+        _lastRefreshTick = currentTick;
       }
-      _lastRefreshTick = currentTick;
 
       // Top search & category filter bar
       Rect searchBarRect = new(inRect.x, inRect.y, inRect.width, HeaderHeight);
@@ -207,7 +230,9 @@ namespace ArchoStorage.UI
           Widgets.DrawAltRect(rowRect);
         }
 
-        if (_selectedEntry != null && ReferenceEquals(_selectedEntry.Snapshot.Representative, entry.Snapshot.Representative))
+        if (_selectedEntry != null
+          && ReferenceEquals(_selectedEntry.Owner, entry.Owner)
+          && _selectedEntry.Snapshot.Key.Equals(entry.Snapshot.Key))
         {
           Widgets.DrawHighlightSelected(rowRect);
         }
@@ -260,6 +285,7 @@ namespace ArchoStorage.UI
       }
 
       Thing rep = _selectedEntry.Snapshot.Representative;
+      Thing innerThing = rep.GetInnerIfMinified();
 
       // Header with Icon, Label, and "i" InfoCardButton
       Rect headerRect = new(inner.x, inner.y, inner.width, 36f);
@@ -267,7 +293,7 @@ namespace ArchoStorage.UI
       Widgets.ThingIcon(iconRect, rep);
 
       Rect infoBtnRect = new(headerRect.xMax - 28f, headerRect.y + 4f, 24f, 24f);
-      Widgets.InfoCardButton(infoBtnRect.x, infoBtnRect.y, rep);
+      Widgets.InfoCardButton(infoBtnRect.x, infoBtnRect.y, innerThing);
       TooltipHandler.TipRegion(infoBtnRect, "ArchoStorage_InfoButtonTooltip".Translate());
 
       Rect titleRect = new(iconRect.xMax + 8f, headerRect.y, infoBtnRect.x - iconRect.xMax - 12f, headerRect.height);
@@ -299,8 +325,7 @@ namespace ArchoStorage.UI
 
     private void DrawAttributeSummary(Rect rect, StoredEntry entry)
     {
-      Thing rep = entry.Snapshot.Representative;
-      var rows = BuildAttributeRows(entry.Snapshot, rep);
+      List<KeyValuePair<string, string>> rows = GetCachedAttributeRows(entry);
 
       Widgets.DrawLineHorizontal(rect.x, rect.y, rect.width);
       Rect headerRect = new(rect.x, rect.y + 4f, rect.width, 24f);
@@ -382,7 +407,7 @@ namespace ArchoStorage.UI
 
       bool canRetrieve = available > 0;
       bool canEquip = canRetrieve && IsEquippableItem(rep);
-      bool canSidearm = canRetrieve && ReflectionSidearmBridge.Instance.IsValidSidearmItem(rep);
+      bool canSidearm = canRetrieve && _sidearmBridge.IsValidSidearmItem(rep);
 
       GUI.enabled = canRetrieve;
       if (Widgets.ButtonText(retrieveRect, "ArchoStorage_ButtonRetrieve".Translate()))
@@ -478,7 +503,7 @@ namespace ArchoStorage.UI
       return item.def.IsApparel || item.def.IsWeapon || item.TryGetComp<CompEquippable>() != null;
     }
 
-    private static bool IsPawnEligible(Pawn pawn, Thing item, bool asSidearm)
+    private bool IsPawnEligible(Pawn pawn, Thing item, bool asSidearm)
     {
       if (pawn == null || pawn.Dead || pawn.Downed || !pawn.IsColonistPlayerControlled)
       {
@@ -487,7 +512,7 @@ namespace ArchoStorage.UI
 
       if (asSidearm)
       {
-        return ReflectionSidearmBridge.Instance.CanPawnEquipSidearm(pawn, item);
+        return _sidearmBridge.CanPawnEquipSidearm(pawn, item);
       }
 
       if (item.def.IsApparel)
@@ -513,23 +538,27 @@ namespace ArchoStorage.UI
       Thing rep)
     {
       var rows = new List<KeyValuePair<string, string>>();
+      Thing inner = rep.GetInnerIfMinified();
 
-      string category = rep.def.FirstThingCategory?.LabelCap.ToString() ?? "ArchoStorage_AttrNone".Translate().ToString();
+      string category = inner.def.FirstThingCategory?.LabelCap.ToString()
+        ?? rep.def.FirstThingCategory?.LabelCap.ToString()
+        ?? "ArchoStorage_AttrNone".Translate().ToString();
       rows.Add(new("ArchoStorage_AttrCategory".Translate(), category));
 
-      if (rep.Stuff != null)
+      ThingDef? stuff = inner.Stuff ?? rep.Stuff;
+      if (stuff != null)
       {
-        rows.Add(new("ArchoStorage_AttrStuff".Translate(), rep.Stuff.LabelCap));
+        rows.Add(new("ArchoStorage_AttrStuff".Translate(), stuff.LabelCap));
       }
 
-      if (rep.TryGetQuality(out QualityCategory qc))
+      if (inner.TryGetQuality(out QualityCategory qc) || rep.TryGetQuality(out qc))
       {
         rows.Add(new("ArchoStorage_AttrQuality".Translate(), qc.GetLabel()));
       }
 
-      if (rep.def.useHitPoints)
+      if (inner.def.useHitPoints)
       {
-        rows.Add(new("ArchoStorage_AttrHitPoints".Translate(), $"{rep.HitPoints} / {rep.MaxHitPoints}"));
+        rows.Add(new("ArchoStorage_AttrHitPoints".Translate(), $"{inner.HitPoints} / {inner.MaxHitPoints}"));
       }
 
       rows.Add(new(
@@ -546,13 +575,13 @@ namespace ArchoStorage.UI
         rows.Add(new("ArchoStorage_AttrTainted".Translate(), "ArchoStorage_AttrYes".Translate()));
       }
 
-      CompBiocodable? bio = rep.TryGetComp<CompBiocodable>();
+      CompBiocodable? bio = inner.TryGetComp<CompBiocodable>() ?? rep.TryGetComp<CompBiocodable>();
       if (bio != null && bio.Biocoded)
       {
         rows.Add(new("ArchoStorage_AttrBiocoded".Translate(), bio.CodedPawnLabel ?? "ArchoStorage_AttrYes".Translate().ToString()));
       }
 
-      CompRottable? rot = rep.TryGetComp<CompRottable>();
+      CompRottable? rot = inner.TryGetComp<CompRottable>() ?? rep.TryGetComp<CompRottable>();
       if (rot != null)
       {
         rows.Add(new("ArchoStorage_AttrRotState".Translate(), $"{rot.Stage} ({rot.RotProgressPct:P0})"));
@@ -578,12 +607,26 @@ namespace ArchoStorage.UI
       return rows;
     }
 
+    private List<KeyValuePair<string, string>> GetCachedAttributeRows(StoredEntry entry)
+    {
+      if (ReferenceEquals(_cachedAttrEntry, entry) && _cachedAttrRows != null)
+      {
+        return _cachedAttrRows;
+      }
+
+      _cachedAttrEntry = entry;
+      _cachedAttrRows = BuildAttributeRows(entry.Snapshot, entry.Snapshot.Representative);
+      return _cachedAttrRows;
+    }
+
     private void RebuildEntries()
     {
       ItemGroupKey? prevKey = _selectedEntry?.Snapshot.Key;
       Building_ArchoStorage? prevOwner = _selectedEntry?.Owner;
 
       _allEntries.Clear();
+      _cachedAttrEntry = null;
+      _cachedAttrRows = null;
       var catSet = new HashSet<ThingCategoryDef>();
 
       for (int i = 0; i < _buildings.Count; i++)
@@ -606,10 +649,15 @@ namespace ArchoStorage.UI
         }
       }
 
-      _allEntries.Sort((a, b) => string.Compare(a.DisplayLabel, b.DisplayLabel, StringComparison.OrdinalIgnoreCase));
+      _allEntries.Sort(static (a, b) => string.Compare(a.DisplayLabel, b.DisplayLabel, StringComparison.OrdinalIgnoreCase));
 
       _availableCategories.Clear();
-      _availableCategories.AddRange(catSet.OrderBy(c => c.label, StringComparer.OrdinalIgnoreCase));
+      foreach (ThingCategoryDef category in catSet)
+      {
+        _availableCategories.Add(category);
+      }
+
+      _availableCategories.Sort(static (a, b) => string.Compare(a.label, b.label, StringComparison.OrdinalIgnoreCase));
 
       if (_selectedCategory != null && !catSet.Contains(_selectedCategory))
       {
@@ -628,7 +676,7 @@ namespace ArchoStorage.UI
       for (int i = 0; i < _allEntries.Count; i++)
       {
         StoredEntry entry = _allEntries[i];
-        if (_selectedCategory != null && !entry.Categories.Contains(_selectedCategory))
+        if (_selectedCategory != null && !entry.HasCategory(_selectedCategory))
         {
           continue;
         }
@@ -643,14 +691,29 @@ namespace ArchoStorage.UI
 
       if (preferredKey.HasValue && preferredOwner != null)
       {
-        _selectedEntry = _filteredEntries.FirstOrDefault(e =>
-          e.Owner == preferredOwner && e.Snapshot.Key.Equals(preferredKey.Value));
+        _selectedEntry = FindEntry(_filteredEntries, preferredOwner, preferredKey.Value);
       }
       else if (_selectedEntry != null)
       {
-        _selectedEntry = _filteredEntries.FirstOrDefault(e =>
-          e.Owner == _selectedEntry.Owner && e.Snapshot.Key.Equals(_selectedEntry.Snapshot.Key));
+        _selectedEntry = FindEntry(_filteredEntries, _selectedEntry.Owner, _selectedEntry.Snapshot.Key);
       }
+    }
+
+    private static StoredEntry? FindEntry(
+      List<StoredEntry> entries,
+      Building_ArchoStorage owner,
+      ItemGroupKey key)
+    {
+      for (int i = 0; i < entries.Count; i++)
+      {
+        StoredEntry candidate = entries[i];
+        if (ReferenceEquals(candidate.Owner, owner) && candidate.Snapshot.Key.Equals(key))
+        {
+          return candidate;
+        }
+      }
+
+      return null;
     }
   }
 }

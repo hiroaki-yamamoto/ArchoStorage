@@ -38,5 +38,15 @@ namespace ArchoStorage.Tests
       Assert.AreEqual("123", QuantityResolver.SanitizeNumericInput("a1b2c3-"));
       Assert.AreEqual(string.Empty, QuantityResolver.SanitizeNumericInput("abc"));
     }
+
+    [TestMethod]
+    public void SanitizeNumericInput_HandlesPureDigitsAndLongInputsSafely()
+    {
+      const string pureDigits = "987654321";
+      Assert.AreSame(pureDigits, QuantityResolver.SanitizeNumericInput(pureDigits));
+
+      string longMixed = new string('x', 500) + "42" + new string('y', 500);
+      Assert.AreEqual("42", QuantityResolver.SanitizeNumericInput(longMixed));
+    }
   }
 }

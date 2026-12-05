@@ -1,5 +1,3 @@
-using System;
-using System.Reflection;
 using ArchoStorage.Integration;
 using HarmonyLib;
 using Verse;
@@ -26,7 +24,7 @@ namespace ArchoStorage
       try
       {
         var harmony = new Harmony(HarmonyId);
-        harmony.PatchAll(Assembly.GetExecutingAssembly());
+        harmony.PatchAll(typeof(ArchoStorageMod).Assembly);
       }
       catch (Exception ex)
       {

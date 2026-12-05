@@ -1,5 +1,3 @@
-using System;
-using System.Collections.Generic;
 using ArchoStorage.Core;
 using ArchoStorage.Domain;
 using HarmonyLib;
@@ -131,7 +129,7 @@ namespace ArchoStorage.Patches
 
         long needed = stackCount > 0 ? stackCount : 1;
         ItemGroupKey key = ItemGroupKeyFactory.Create(target.Thing);
-        long available = GetAvailableCountForKey(storage, key);
+        long available = storage.Catalog.GetAvailableCount(key);
         if (available < needed && claimant.jobs?.curDriver != null && claimant.CurJob != null)
         {
           available += storage.Catalog.GetReservedQuantity(claimant.CurJob.loadID, key);
@@ -175,7 +173,7 @@ namespace ArchoStorage.Patches
           return false;
         }
 
-        long available = GetAvailableCountForThing(storage, target.Thing);
+        long available = storage.Catalog.GetAvailableCount(ItemGroupKeyFactory.Create(target.Thing));
         __result = available > int.MaxValue ? int.MaxValue : (int)available;
         return false;
       }
@@ -261,10 +259,14 @@ namespace ArchoStorage.Patches
         return;
       }
 
-      List<Building_ArchoStorage> buildings = registry.GetSpawnedBuildings();
+      IReadOnlyList<Building_ArchoStorage> buildings = registry.GetSpawnedBuildingsSnapshot();
       for (int i = 0; i < buildings.Count; i++)
       {
-        buildings[i].Catalog.ReleaseReservation(job.loadID);
+        Building_ArchoStorage b = buildings[i];
+        if (b != null && b.Spawned && !b.Destroyed)
+        {
+          b.Catalog.ReleaseReservation(job.loadID);
+        }
       }
     }
 
@@ -365,10 +367,15 @@ namespace ArchoStorage.Patches
               if (registry != null && registry.HasSpawnedBuildings)
               {
                 ItemGroupKey key = ItemGroupKeyFactory.Create(targetThing);
-                List<Building_ArchoStorage> buildings = registry.GetSpawnedBuildings();
+                IReadOnlyList<Building_ArchoStorage> buildings = registry.GetSpawnedBuildingsSnapshot();
                 for (int i = 0; i < buildings.Count; i++)
                 {
                   Building_ArchoStorage b = buildings[i];
+                  if (b == null || !b.Spawned || b.Destroyed)
+                  {
+                    continue;
+                  }
+
                   if (b.Position.AdjacentTo8WayOrInside(actor.Position) || actor.Position.DistanceToSquared(b.Position) <= 16f)
                   {
                     Thing? replacement = b.FindAvailableItemForJob(key);
@@ -387,26 +394,6 @@ namespace ArchoStorage.Patches
 
         originalInit?.Invoke();
       };
-    }
-
-    private static long GetAvailableCountForThing(Building_ArchoStorage storage, Thing thing)
-    {
-      ItemGroupKey key = ItemGroupKeyFactory.Create(thing);
-      return GetAvailableCountForKey(storage, key);
-    }
-
-    private static long GetAvailableCountForKey(Building_ArchoStorage storage, ItemGroupKey key)
-    {
-      IReadOnlyList<StorageBucketSnapshot<Thing>> snaps = storage.Catalog.GetSnapshotsByDef(key.DefName);
-      for (int i = 0; i < snaps.Count; i++)
-      {
-        if (snaps[i].Key.Equals(key))
-        {
-          return snaps[i].AvailableCount;
-        }
-      }
-
-      return 0;
     }
 
     private static long ResolveReserveQuantity(Job job, Thing targetThing, int stackCount)

@@ -4,7 +4,7 @@
   <ResearchProjectDef>
     <defName>ArchoStorage_Research</defName>
     <label>archotech matter containment</label>
-    <description>Research non-Euclidean archotech containment fields capable of compressing arbitrary quantities of matter into an extradimensional pocket without spatial degradation, paired with optional per-item cryo-stasis.</description>
+    <description>Research non-Euclidean archotech containment fields capable of compressing arbitrary quantities of matter into an extradimensional pocket without spatial degradation, paired with optional cryo-stasis.</description>
     <baseCost>5520</baseCost>
     <techLevel>Ultra</techLevel>
     <prerequisites>

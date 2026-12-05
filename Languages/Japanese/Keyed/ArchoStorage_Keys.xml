@@ -9,7 +9,7 @@
   <ArchoStorage_WealthCount_Desc>収納されているアイテムの市場価値をコロニー資産に含めるかどうかを切り替えます。</ArchoStorage_WealthCount_Desc>
 
   <ArchoStorage_Refrigeration_Label>冷却機能</ArchoStorage_Refrigeration_Label>
-  <ArchoStorage_Refrigeration_Desc>アイテム1個あたり1Wの電力を消費して腐敗と融解を停止します。電力不足時は自動的に停止します。</ArchoStorage_Refrigeration_Desc>
+  <ArchoStorage_Refrigeration_Desc>1,200Wの電力を消費して腐敗と融解を停止します。電力不足時は自動的に停止します。</ArchoStorage_Refrigeration_Desc>
 
   <ArchoStorage_ForbidOnRetrieve_Label>取り出し時禁止</ArchoStorage_ForbidOnRetrieve_Label>
   <ArchoStorage_ForbidOnRetrieve_Desc>検索ウィンドウから「取り出し」を行ったアイテムを禁止状態にするかどうかを切り替えます。</ArchoStorage_ForbidOnRetrieve_Desc>

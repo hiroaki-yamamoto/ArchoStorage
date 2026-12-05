@@ -1,62 +1,89 @@
-using System;
-
 namespace ArchoStorage.Domain
 {
   /// <summary>
-  /// Encapsulates cryo-stasis refrigeration state, per-item power demand (1 W/item),
+  /// Encapsulates thread-safe cryo-stasis refrigeration state, fixed power demand (1,200 W),
   /// and anti-oscillation brownout hysteresis.
   /// </summary>
   public sealed class RefrigerationController
   {
-    /// <summary>Power consumed per stored item in watts when refrigeration is active.</summary>
-    public const float WattsPerItem = 1.0f;
+    /// <summary>Fixed power consumed in watts when refrigeration is active.</summary>
+    public const float FixedWatts = 1200.0f;
+
+    private readonly object _syncRoot = new();
+    private bool _switchEnabled = true;
+    private bool _isRefrigerating = true;
 
     /// <summary>
     /// User-controlled refrigeration switch state (defaults to ON).
     /// </summary>
-    public bool SwitchEnabled { get; set; } = true;
+    public bool SwitchEnabled
+    {
+      get
+      {
+        lock (_syncRoot)
+        {
+          return _switchEnabled;
+        }
+      }
+      set
+      {
+        lock (_syncRoot)
+        {
+          _switchEnabled = value;
+        }
+      }
+    }
 
     /// <summary>
     /// True while cryo-stasis is actively powered and halting rot/melting.
     /// </summary>
-    public bool IsRefrigerating { get; set; } = true;
+    public bool IsRefrigerating
+    {
+      get
+      {
+        lock (_syncRoot)
+        {
+          return _isRefrigerating;
+        }
+      }
+      set
+      {
+        lock (_syncRoot)
+        {
+          _isRefrigerating = value;
+        }
+      }
+    }
 
     /// <summary>
     /// Computes power demand in watts when refrigeration is enabled.
     /// </summary>
-    /// <param name="totalItemCount">Total stored item units.</param>
-    /// <returns>Required watts (1 W per stored item when switch is ON, 0 W when OFF).</returns>
-    public float GetRequiredWatts(long totalItemCount)
+    /// <returns>Required watts (1,200 W when switch is ON, 0 W when OFF).</returns>
+    public float GetRequiredWatts()
     {
-      if (!SwitchEnabled || totalItemCount <= 0)
+      lock (_syncRoot)
       {
-        return 0f;
+        return _switchEnabled ? FixedWatts : 0f;
       }
-
-      return totalItemCount * WattsPerItem;
     }
 
     /// <summary>
     /// Computes the RimWorld CompPowerTrader PowerOutput value (negative for consumption).
     /// </summary>
-    /// <param name="totalItemCount">Total stored item units.</param>
-    /// <returns>Negative watts when actively refrigerating; 0 when OFF or suspended.</returns>
-    public float GetDesiredPowerOutput(long totalItemCount)
+    /// <returns>Negative watts (-1,200 W) when actively refrigerating; 0 when OFF or suspended.</returns>
+    public float GetDesiredPowerOutput()
     {
-      if (!SwitchEnabled || !IsRefrigerating || totalItemCount <= 0)
+      lock (_syncRoot)
       {
-        return 0f;
+        return _switchEnabled && _isRefrigerating ? -FixedWatts : 0f;
       }
-
-      return -(totalItemCount * WattsPerItem);
     }
 
     /// <summary>
     /// Evaluates whether active refrigeration should continue, suspend due to power
     /// deficit, or resume once grid generation exceeds consumption by at least
-    /// the storage's demand.
+    /// the storage's fixed demand.
     /// </summary>
-    /// <param name="totalItemCount">Current stored item units.</param>
     /// <param name="isSpawned">Whether the building is currently spawned on a map.</param>
     /// <param name="hasPowerNet">Whether the building is connected to a PowerNet.</param>
     /// <param name="hasActivePowerSource">Whether the PowerNet has an active generator/source.</param>
@@ -64,47 +91,42 @@ namespace ArchoStorage.Domain
     /// <param name="netSurplusWatts">Net grid surplus in watts (generation minus current consumption).</param>
     /// <returns>True if <see cref="IsRefrigerating"/> changed state.</returns>
     public bool Evaluate(
-      long totalItemCount,
       bool isSpawned,
       bool hasPowerNet,
       bool hasActivePowerSource,
       bool compPowerOn,
       float netSurplusWatts)
     {
-      bool previous = IsRefrigerating;
-
-      if (!isSpawned || !SwitchEnabled || !hasPowerNet || !hasActivePowerSource)
+      lock (_syncRoot)
       {
-        IsRefrigerating = false;
-        return previous != IsRefrigerating;
-      }
+        bool previous = _isRefrigerating;
 
-      float required = GetRequiredWatts(totalItemCount);
-      if (required <= 0f)
-      {
-        IsRefrigerating = compPowerOn;
-        return previous != IsRefrigerating;
-      }
-
-      if (IsRefrigerating)
-      {
-        // Suspend if grid blacked out or net consumption exceeds generation.
-        if (!compPowerOn || netSurplusWatts < -0.01f)
+        if (!isSpawned || !_switchEnabled || !hasPowerNet || !hasActivePowerSource)
         {
-          IsRefrigerating = false;
+          _isRefrigerating = false;
+          return previous != _isRefrigerating;
         }
-      }
-      else
-      {
-        // Resume only when net surplus can absorb the full refrigeration demand
-        // so generation strictly meets or exceeds total consumption.
-        if (netSurplusWatts >= required)
-        {
-          IsRefrigerating = true;
-        }
-      }
 
-      return previous != IsRefrigerating;
+        if (_isRefrigerating)
+        {
+          // Suspend if grid blacked out or net consumption exceeds generation.
+          if (!compPowerOn || netSurplusWatts < -0.01f)
+          {
+            _isRefrigerating = false;
+          }
+        }
+        else
+        {
+          // Resume only when net surplus can absorb the full refrigeration demand
+          // so generation strictly meets or exceeds total consumption.
+          if (netSurplusWatts >= FixedWatts)
+          {
+            _isRefrigerating = true;
+          }
+        }
+
+        return previous != _isRefrigerating;
+      }
     }
   }
 }
