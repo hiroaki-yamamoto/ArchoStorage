@@ -38,7 +38,8 @@ namespace ArchoStorage.Tests
     [TestMethod]
     public void BuildingDefXml_ReferencesExistingThingClassAndHasNoHitPoints()
     {
-      string xmlPath = FindModFile(@"1.7\Defs\ThingDefs_Buildings\Buildings_ArchoStorage.xml");
+      string xmlPath = FindModFile(
+        "1.7", "Defs", "ThingDefs_Buildings", "Buildings_ArchoStorage.xml");
       XDocument doc = XDocument.Load(xmlPath);
       XElement def = doc.Root!
         .Elements("ThingDef")
@@ -47,7 +48,8 @@ namespace ArchoStorage.Tests
       string? declaredThingClass = (string?)def.Element("thingClass");
       Assert.AreEqual($"ArchoStorage.Core.{nameof(Building_ArchoStorage)}", declaredThingClass);
 
-      string csPath = FindModFile(@"ArchoStorage\Core\Building_ArchoStorage.cs");
+      string csPath = FindModFile(
+        "ArchoStorage", "Core", "Building_ArchoStorage.cs");
       string csSource = File.ReadAllText(csPath);
       Assert.IsTrue(csSource.Contains("namespace ArchoStorage.Core", StringComparison.Ordinal));
       Assert.IsTrue(csSource.Contains($"class {nameof(Building_ArchoStorage)}", StringComparison.Ordinal));
@@ -68,8 +70,16 @@ namespace ArchoStorage.Tests
       Assert.AreEqual("false", ((string?)building.Element("repairable"))?.ToLowerInvariant());
     }
 
-    private static string FindModFile(string relativePath)
+    private static string FindModFile(params string[] pathSegments)
     {
+      if (pathSegments == null || pathSegments.Length == 0)
+      {
+        throw new ArgumentException(
+          "At least one path segment must be provided.",
+          nameof(pathSegments));
+      }
+
+      string relativePath = Path.Combine(pathSegments);
       var dir = new DirectoryInfo(AppContext.BaseDirectory);
       while (dir != null)
       {

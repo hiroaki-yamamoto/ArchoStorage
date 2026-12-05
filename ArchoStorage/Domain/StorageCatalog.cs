@@ -593,6 +593,82 @@ namespace ArchoStorage.Domain
     }
 
     /// <summary>
+    /// Recomputes a bucket's total count and market value from its live backing items
+    /// (O(1) for stackable buckets of up to 4 cell stacks) and clamps reservations if needed.
+    /// </summary>
+    public bool SyncBucketFromLiveItems(ItemGroupKey key)
+    {
+      lock (_syncRoot)
+      {
+        if (!_buckets.TryGetValue(key, out Bucket? bucket))
+        {
+          return false;
+        }
+
+        long prevTotal = bucket.TotalCount;
+        long newTotal = 0;
+        for (int i = bucket.Items.Count - 1; i >= 0; i--)
+        {
+          int c = _adapter.GetStackCount(bucket.Items[i]);
+          if (c <= 0)
+          {
+            bucket.Items.RemoveAt(i);
+          }
+          else
+          {
+            newTotal += c;
+          }
+        }
+
+        long delta = newTotal - prevTotal;
+        bucket.TotalCount = newTotal;
+        _totalItemCount = Math.Max(0L, _totalItemCount + delta);
+        _totalMarketValue = Math.Max(0d, _totalMarketValue + (bucket.UnitMarketValue * delta));
+
+        if (bucket.TotalCount <= 0 || bucket.Items.Count == 0)
+        {
+          RemoveBucketInternal(key, bucket);
+        }
+        else if (bucket.ReservedCount > bucket.TotalCount)
+        {
+          ClampReservationsToBucketTotalUnlocked(key, bucket);
+        }
+
+        if (_buckets.Count == 0)
+        {
+          _totalItemCount = 0;
+          _totalMarketValue = 0d;
+        }
+
+        return true;
+      }
+    }
+
+    /// <summary>
+    /// Splits <paramref name="totalCount"/> evenly into at most <paramref name="slotCount"/>
+    /// positive stack amounts (e.g. for distributing a stack across 2x2 storage cells).
+    /// </summary>
+    public static int[] ComputeEvenCellCounts(long totalCount, int slotCount = 4)
+    {
+      if (totalCount <= 0 || slotCount <= 0)
+      {
+        return Array.Empty<int>();
+      }
+
+      int activeSlots = (int)Math.Min(totalCount, slotCount);
+      var result = new int[activeSlots];
+      long baseAmt = totalCount / activeSlots;
+      long remainder = totalCount % activeSlots;
+      for (int i = 0; i < activeSlots; i++)
+      {
+        long part = baseAmt + (i < remainder ? 1 : 0);
+        result[i] = part > int.MaxValue ? int.MaxValue : (int)part;
+      }
+
+      return result;
+    }
+
+    /// <summary>
     /// Returns true if the catalog contains at least one unreserved item matching <paramref name="defName"/>.
     /// </summary>
     public bool ContainsAvailableDef(string defName)
