@@ -6,7 +6,7 @@ content: Detailed technical and functional specification for the ArchoStorage Ri
 
 # 1. Overview & Target Environment
 
-`ArchoStorage` is a RimWorld 1.7 mod that adds an Ultratech, Archonexus-core-inspired high-capacity storage building with unlimited item capacity, optional refrigeration, toggleable colony wealth contribution, and a dedicated item search and retrieval UI.
+`ArchoStorage` is a RimWorld 1.7 mod that adds an Ultratech, Archonexus-core-inspired high-capacity storage building with unlimited practical item capacity, optional refrigeration, toggleable colony wealth contribution, and a dedicated item search and retrieval UI.
 
 ## 1.1 Technical Stack (Verified from Workspace)
 
@@ -14,6 +14,7 @@ content: Detailed technical and functional specification for the ArchoStorage Ri
 - **Game Reference**: `Krafs.Rimworld.Ref` `1.7.5028`
 - **Patching Library**: `Lib.Harmony` `3.0.0-rc.10` (`ExcludeAssets="runtime"`, provided at runtime by RimWorld Harmony mod)
 - **Solution / Projects**: `ArchoStorage.slnx` (`ArchoStorage/ArchoStorage.csproj`, `ArchoStorage.Tests/ArchoStorage.Tests.csproj`)
+- **Test Runner & CI**: `Microsoft.Testing.Platform` (`global.json`), `MSTest.TestFramework` / `MSTest.TestAdapter` `4.5.3`, `Microsoft.NET.Test.Sdk` `18.12.0`, GitHub Actions workflow `.github/workflows/test.yml`
 - **Compiled Output**: `1.7/Assemblies/ArchoStorage.dll` (Release build)
 
 ## 1.2 Mod Directory Layout
@@ -27,6 +28,10 @@ ArchoStorage/ (mod root)
 ├── LoadFolders.xml
 ├── global.json
 ├── ArchoStorage.slnx
+├── .github/
+│   ├── CODEOWNERS
+│   └── workflows/
+│       └── test.yml
 ├── 1.7/
 │   ├── Assemblies/
 │   │   └── ArchoStorage.dll
@@ -67,36 +72,49 @@ ArchoStorage/ (mod root)
 │   ├── Components/
 │   │   └── CompArchoGlower.cs
 │   ├── Core/
+│   │   ├── ArchoStorageCellLayout.cs
+│   │   ├── ArchoStorageSelectionUtility.cs
 │   │   ├── Building_ArchoStorage.cs
 │   │   ├── Command_ArchoToggle.cs
 │   │   ├── ItemGroupKeyFactory.cs
 │   │   ├── MapComponent_ArchoStorageRegistry.cs
 │   │   └── RimWorldItemAdapter.cs
 │   ├── Domain/
+│   │   ├── BuildingStatPolicy.cs
+│   │   ├── DynamicStackLimitCoordinator.cs
 │   │   ├── ItemGroupKey.cs
 │   │   ├── MultiSelectSwitchEvaluator.cs
 │   │   ├── QuantityResolver.cs
 │   │   ├── RefrigerationController.cs
 │   │   ├── StorageCatalog.cs
+│   │   ├── StoredThingGizmoPolicy.cs
 │   │   └── VirtualReservation.cs
 │   ├── Integration/
 │   │   ├── ISidearmBridge.cs
-│   │   └── ReflectionSidearmBridge.cs
+│   │   ├── ReflectionSidearmBridge.cs
+│   │   └── SidearmDelegateCompiler.cs
 │   ├── Jobs/
 │   │   └── JobDriver_EquipFromStorage.cs
 │   ├── Patches/
+│   │   ├── BuildingStatsPatches.cs
+│   │   ├── StackLimitPatches.cs
 │   │   ├── StorageHaulAndSearchPatches.cs
 │   │   ├── TradeAndCaravanPatches.cs
+│   │   ├── VisualAndInteractionPatches.cs
 │   │   └── WealthAndResourcePatches.cs
 │   └── UI/
 │       └── Dialog_ArchoStorageSearch.cs
 └── ArchoStorage.Tests/
     ├── ArchoStorage.Tests.csproj
+    ├── BuildingStatPolicyTests.cs
+    ├── DynamicStackLimitCoordinatorTests.cs
     ├── ItemGroupKeyTests.cs
     ├── MultiSelectSwitchTests.cs
     ├── QuantityResolverTests.cs
     ├── RefrigerationControllerTests.cs
-    └── StorageCatalogTests.cs
+    ├── SidearmDelegateCompilerTests.cs
+    ├── StorageCatalogTests.cs
+    └── StoredThingGizmoPolicyTests.cs
 ```
 
 ---
@@ -106,12 +124,12 @@ ArchoStorage/ (mod root)
 ## 2.1 Building Visual Textures
 
 - **Art Direction**: Match RimWorld's vanilla art style; modeled after the **Archonexus core** (faceted metallic-white/gold/dark-slate casing with recessed energy conduits).
-- **Footprint & Orientation**: `2x2` tiles (`drawSize = (2, 2)` or scaled appropriately for crispness at 128px/256px per tile).
-- **Rotatable Graphics**: Must use `Graphic_Multi` with four directional variants (`_north`, `_east`, `_south`, `_west`) so rotation is visually distinct and accurate.
-- **No Stored Item Rendering**: Because capacity is unlimited and stored items are hidden internally, the texture must be self-contained with no item slots or shelf overlays.
+- **Footprint & Orientation**: `2x2` tiles (`drawSize = (2, 2)`).
+- **Rotatable Graphics**: Uses `Graphic_Multi` (`ShaderDatabase.Cutout`) with four directional variants (`_north`, `_east`, `_south`, `_west`) so rotation is visually distinct and accurate.
+- **No Stored Item Rendering**: Because capacity is unlimited and stored items are hidden visually, the texture is self-contained with no item slots or shelf overlays.
 - **Refrigeration Visual State**:
   - **OFF State (`ArchoStorage_Off_*`)**: Dormant/unlit conduits. Displayed when the Refrigeration Switch is OFF, the building is unpowered/disconnected, or refrigeration is suspended due to insufficient grid power.
-  - **ON State (`ArchoStorage_On_*`)**: Active glowing cyan/archo-frost conduits (optionally paired with a subtle `CompGlower` cyan light while actively refrigerating). Displayed only when the Refrigeration Switch is ON and grid power sustains the refrigeration load.
+  - **ON State (`ArchoStorage_On_*`)**: Active glowing cyan/archo-frost conduits, paired with `CompArchoGlower` (`glowRadius = 4`, `glowColor = (70, 225, 240, 0)`) emitting cyan light only when `Spawned && IsRefrigerating`. Displayed only when the Refrigeration Switch is ON and grid power sustains the refrigeration load.
 
 ## 2.2 Command Palette Textures
 
@@ -120,13 +138,13 @@ ArchoStorage/ (mod root)
 | Check Contents | `UI/Commands/CheckContents` | Magnifying glass over an Archotech cube/container |
 | Wealth Count Switch | `UI/Commands/WealthCount` | Silver coin / wealth icon combined with storage core |
 | Refrigeration Switch | `UI/Commands/Refrigeration` | Snowflake / frost icon in vanilla command style |
-| Forbid Switch | Vanilla `TexCommand.ForbidOff` / `TexCommand.ForbidOn` | Standard RimWorld forbid hand/cross icon with toggle indicator |
+| Forbid Switch | Vanilla `TexCommand.ForbidOff` (with `Command_Toggle` ON/OFF indicator) | Standard RimWorld forbid hand/cross icon with toggle indicator |
 
 ## 2.3 Definition Files
 
-1. **Research Definition (`ResearchProjects_ArchoStorage.xml`)**: Unlocks the building.
-2. **Building Definition (`Buildings_ArchoStorage.xml`)**: Defines `ArchoStorage_Core` (`ArchoStorage.Core.Building_ArchoStorage`), `useHitPoints = false` (no HP attribute), `tickerType = Normal`, stats (excluding `MaxHitPoints`), build cost, `<minifiedDef>MinifiedThing</minifiedDef>`, `<thingCategories>`, `CompPowerTrader`, `StorageSettings`, and `GraphicData` (without `damageData`).
-3. **Job Definitions (`Jobs_ArchoStorage.xml`)**: Custom `JobDef`s if needed for direct equip / sidearm equip / container extraction orchestration.
+1. **Research Definition (`ResearchProjects_ArchoStorage.xml`)**: Defines `ArchoStorage_Research` unlocking the building.
+2. **Building Definition (`Buildings_ArchoStorage.xml`)**: Defines `ArchoStorage_Core` (`ArchoStorage.Core.Building_ArchoStorage`), `useHitPoints = false` (no HP attribute), `drawDamagedOverlay = false`, `tickerType = Normal`, `maxItemsInCell = 100000`, `preventDeteriorationOnTop = true`, `ignoreStoredThingsBeauty = true`, `blueprintClass = Blueprint_Storage`, `storageGroupTag = ArchoStorage`, `fixedStorageSettings` (allowing `Root` with `disallowNotEverStorable = true`, disallowing `Plants` and `ArchoStorage_Core` while allowing `Buildings` for minified buildings), `defaultStorageSettings` (`Preferred` priority), `inspectorTabs` (`ITab_Storage`), stats (excluding `MaxHitPoints`), build cost (`Plasteel 100`, `Gold 20`, `ComponentSpacer 4`), `<minifiedDef>MinifiedThing</minifiedDef>`, `<thingCategories><li>BuildingsMisc</li></thingCategories>`, `CompPowerTrader` (`basePowerConsumption = 0`), `ArchoStorage.CompProperties_ArchoGlower`, and `GraphicData` (without `damageData`).
+3. **Job Definitions (`Jobs_ArchoStorage.xml`)**: Defines `ArchoStorage_EquipFromStorage` (`ArchoStorage.JobDriver_EquipFromStorage`) and `ArchoStorage_EquipSidearmFromStorage` (`ArchoStorage.JobDriver_EquipSidearmFromStorage`).
 
 ---
 
@@ -135,207 +153,207 @@ ArchoStorage/ (mod root)
 ## 3.1 Research
 
 - **DefName**: `ArchoStorage_Research`
+- **Label**: `archotech matter containment`
 - **Tech Level**: `Ultra` (Ultratech)
 - **Research Cost (`baseCost`)**: `5520`
 - **Prerequisites**: `ComplexFurniture` (Complex furniture)
-- **Name & Description**: Lore-consistent Ultratech name (e.g., *Archotech Matter Containment*) and description explaining non-Euclidean Archotech containment fields capable of holding arbitrary matter with optional cryo-stasis.
+- **Research Tree Coordinates**: `researchViewX = 2.00`, `researchViewY = 4.20`
+- **Description**: Explains non-Euclidean archotech containment fields capable of compressing arbitrary quantities of matter into an extradimensional pocket without spatial degradation, paired with optional cryo-stasis.
 
 ## 3.2 Building Behavior & Placement
 
 - **DefName**: `ArchoStorage_Core`
-- **ThingClass**: `ArchoStorage.Core.Building_ArchoStorage` (inherits `Building_Storage`, implements `IThingHolder`)
-- **Size**: `2x2` (`<size>(2,2)</size>`)
-- **Rotatable**: `<rotatable>true</rotatable>`
+- **ThingClass**: `ArchoStorage.Core.Building_ArchoStorage` (inherits `Building_Storage`, implements `IThingHolder`, `IThingHolderTickable`, `IThingHolderEvents<Thing>` with `ShouldTickContents => false`)
+- **Size & Placement**: `2x2` (`<size>(2,2)</size>`), `<rotatable>true</rotatable>`, `<defaultPlacingRot>South</defaultPlacingRot>`, `<surfaceType>Item</surfaceType>`, `<canOverlapZones>false</canOverlapZones>`, `<terrainAffordanceNeeded>Light</terrainAffordanceNeeded>`, `<designationCategory>Furniture</designationCategory>`, `<uiOrder>2060</uiOrder>`.
+- **Stats & Cost**: `WorkToBuild = 4000`, `Mass = 25`, `Flammability = 0`, `Beauty = 4`; build cost `100` Plasteel, `20` Gold, `4` Spacer Components.
 - **No Hit Points (HP Attribute Absent)**:
   - The building object has no Hit Points attribute concept itself (`<useHitPoints>false</useHitPoints>`, `<drawDamagedOverlay>false</drawDamagedOverlay>`, `<repairable>false</repairable>`, no `<MaxHitPoints>` in `<statBases>`, and no `<damageData>` in `<graphicData>`).
   - It displays no health bar, cannot take damage from combat/fire/explosions/deterioration, cannot be targeted for repair or tantrum smashing, and does not serialize HP in `ExposeData()`.
-  - A Harmony postfix on `StatWorker.ShouldShowFor` hides `StatDefOf.MaxHitPoints` when inspecting the `ArchoStorage_Core` definition in InfoCards.
+  - `BuildingStatsPatches` (`StatWorker.ShouldShowFor` postfix) delegates to `BuildingStatPolicy.ShouldShowStat` to hide `StatDefOf.MaxHitPoints` when inspecting `ArchoStorage_Core` in InfoCards.
 - **Wall-Mounted Item Non-Obstruction**:
   - Must **not** obstruct Pawns from installing, uninstalling, or repairing wall-mounted items (e.g., wall lamps, switches, vents, coolers) on adjacent walls.
-  - Configure `<passability>PassThroughOnly</passability>`, `<pathCost>40</pathCost>` (or similar vanilla shelf value), `<fillPercent>0.5</fillPercent>`, `<castEdgeShadows>false</castEdgeShadows>`, and `<staticSunShadowHeight>0</staticSunShadowHeight>`.
+  - Configured with `<passability>PassThroughOnly</passability>`, `<pathCost>40</pathCost>`, `<fillPercent>0.5</fillPercent>`, `<castEdgeShadows>false</castEdgeShadows>`, `<staticSunShadowHeight>0</staticSunShadowHeight>`, and `<blockLight>false</blockLight>`.
   - Pawns can traverse or stand on the building's footprint tiles to reach adjacent wall tiles without `Impassable` adjacency blocks.
 - **Storage Filter & Linking**:
-  - Inherits standard `Building_Storage` `StorageSettings` (`Allow/Disallow` categories, items, hit points %, quality, rotten, taint) and RimWorld's storage group linking (`StorageGroup`).
-  - Default filter allows standard haulable items (`defaultStorageSettings` configured similarly to a shelf).
+  - Inherits standard `Building_Storage` `StorageSettings` (`Allow/Disallow` categories, items, hit points %, quality, rotten, taint) and RimWorld's storage group linking (`<storageGroupTag>ArchoStorage</storageGroupTag>`).
+  - `Accepts(Thing)` rejects destroyed things, non-items, and nested `ArchoStorage_Core` buildings (including minified ones), checks `HaulDestinationEnabled`, and delegates to `settings.AllowedToAccept(t)`.
+  - `defaultStorageSettings` uses `Preferred` priority and enables `Foods`, `Manufactured`, `ResourcesRaw`, `Items`, `Buildings`, `Weapons`, `Apparel`, and `BodyParts`.
 - **Minification (Uninstall / Reinstall)**:
-  - **Minifiable**: Configure `<minifiedDef>MinifiedThing</minifiedDef>` and `<thingCategories><li>BuildingsMisc</li></thingCategories>` so the building supports standard RimWorld **Uninstall** and **Reinstall** commands.
-  - **Uninstall Behavior**: When uninstalled (`MinifyUtility.MakeMinified` -> `DeSpawn(DestroyMode.Vanish)`), all stored items remain preserved inside `Building_ArchoStorage`'s `innerContainer` and `StorageCatalog` (items are **not** dropped and **not** destroyed).
-    - Upon `DeSpawn`, cancel all active `VirtualReservation`s, unregister the building from `MapComponent_ArchoStorageRegistry` so Pawns cannot target it while minified, flush any pending unrefrigerated rot/melt delta, and set `isRefrigerating = false` (`0 W` power output).
-  - **Reinstall Behavior**: When the `MinifiedThing` is reinstalled (`SpawnSetup`), the exact `Building_ArchoStorage` instance resumes with all stored items, switch states (`wealthCountEnabled`, `refrigerationEnabled`, `forbidOnRetrieveEnabled`), and `StorageSettings` intact, re-registers with `MapComponent_ArchoStorageRegistry`, updates `WealthWatcher` / `ResourceCounter`, and resumes refrigeration if enabled and grid power is sufficient.
+  - **Minifiable**: Configured with `<minifiedDef>MinifiedThing</minifiedDef>` and `<thingCategories><li>BuildingsMisc</li></thingCategories>` for standard RimWorld **Uninstall** and **Reinstall** commands.
+  - **Uninstall Behavior**: When uninstalled (`DeSpawn(DestroyMode.Vanish)`), `StashMapCellsToInnerContainer` despawns all items resting on the building's 4 footprint cells and moves them into `_innerContainer` (`ThingOwner<Thing>`, `dontTickContents = true`), rebuilding `_catalog` from `_innerContainer` (items are **not** dropped and **not** destroyed).
+    - Records `_lastRotProcessedTick`, cancels all active `VirtualReservation`s, unregisters the building from `MapComponent_ArchoStorageRegistry`, sets `IsRefrigerating = false` (`0 W` power output), and notifies `WealthWatcher` and `ResourceCounter`.
+  - **Reinstall Behavior**: When the `MinifiedThing` is reinstalled (`SpawnSetup`), the exact `Building_ArchoStorage` instance re-registers with `MapComponent_ArchoStorageRegistry` with all stored items, switch states (`WealthCountEnabled`, `RefrigerationSwitchEnabled`, `ForbidOnRetrieveEnabled`), and `StorageSettings` intact. If `!respawningAfterLoad && !RefrigerationSwitchEnabled && _lastRotProcessedTick > 0`, `ProcessStashedPerishableDelta` evaluates elapsed unrefrigerated rot/temperature damage. `SynchronizeSpawnedState` then deploys `_innerContainer` items back onto the 4 map cells (`DeployInnerContainerToMapCells`), reconciles `_catalog` from map cells, re-evaluates refrigeration/power, and updates `WealthWatcher` / `ResourceCounter`.
 - **Deconstruction & Destruction**:
-  - **Deconstruct (`DestroyMode.Deconstruct`)**: When the building is deconstructed (via the Deconstruct command/job, distinct from Uninstall), all stored items inside `innerContainer` and `StorageCatalog` are **destroyed (vanish)** — they are **not** dropped onto the map.
-    - Before `base.Destroy(DestroyMode.Deconstruct)`, release any `VirtualReservation`s, call `innerContainer.ClearAndDestroyContents(DestroyMode.Vanish)`, and clear `StorageCatalog` (resetting `TotalItemCount`, `TotalMarketValue`, and `PerishableBuckets` to `0`). Standard building construction material refund (`GenLeaving`) applies only to the building itself.
-  - **Forced Destruction Fallback (`DestroyMode.KillFinalize`)**: Combat/damage destruction cannot occur because the object has no HP attribute; however, if forced destruction occurs via engine events (such as overhead mountain roof collapse or dev tools), remaining contents are handled safely via stack-clamped `ThingOwner.TryDropAll` and `StorageCatalog.Clear()`.
+  - **Deconstruct (`DestroyMode.Deconstruct`)**: When the building is deconstructed, all stored items on the 4 footprint cells and inside `_innerContainer` are **destroyed (vanish)** — they are **not** dropped onto the map.
+    - Releases `VirtualReservation`s, destroys all cell items with `DestroyMode.Vanish`, calls `_innerContainer.ClearAndDestroyContents(DestroyMode.Vanish)`, and calls `_catalog.Clear()`. Standard building construction material refund (`GenLeaving`) applies only to the building itself.
+  - **Forced Destruction Fallback (`DestroyMode.KillFinalize`)**: Combat/damage destruction cannot occur because the object has no HP attribute; if forced destruction occurs via engine events (such as overhead mountain roof collapse or dev tools), `DropAllStoredItemsClamped` extracts all stored items from `_catalog` in stack-limit-clamped chunks and drops them near `Position` outside other `Building_ArchoStorage` cells (followed by `_innerContainer.TryDropAll` and `_catalog.Clear()`).
 
 ## 3.3 Storage Architecture & High-Scale Performance (50,000+ Items)
 
 ### 3.3.1 Architectural Choice & Rationale
 
-Keeping 50,000 physical `Thing` entities spawned on map cells—even with large-stack merging—causes severe TPS degradation for non-stackable items (`stackLimit == 1`, such as 50,000 robes), because:
-- `Map.thingGrid` and `Region.ListerThings` must traverse all entities on those cells during pathing, rendering, click selection, and `GenRadial` / `RegionwiseBFS` searches.
-- `WealthWatcher` and `TickManager` iterate spawned things across the map.
-- Large-stack merging cannot merge non-stackable items with distinct quality, hit points, stuff, or flags.
+To provide unlimited practical storage with full vanilla AI/bill/resource/trade/caravan interoperability while avoiding TPS degradation and visual clutter at 50,000+ items (e.g., 50,000 cloth robes), `ArchoStorage` uses a **Hidden Map-Cell Physical Storage + 4-Cell Stack Balancing + $O(1)$-Indexed `StorageCatalog<Thing>` + `ThingOwner` Minified Stashing** architecture:
 
-Therefore, `ArchoStorage` adopts an **Internal `IThingHolder` Container + Canonical Indexed Catalog (`StorageCatalog`) + Lazy Simulation + On-Demand Extraction** architecture:
-
-1. **Unspawned Internal Containment**:
-   - Items hauled into any cell of the building's `SlotGroup` are immediately ingested into an internal `ThingOwner<Thing>` (with `dontTickContents = true`) and despawned from the map grid.
-   - Stored items are completely hidden from map rendering, cell tooltips, and `Map.thingGrid`.
-2. **Canonical Indexing (`StorageCatalog`)**:
-   - `StorageCatalog` maintains a `Dictionary<ItemGroupKey, ItemBucket>` for `$O(1)$` insertion, lookup, and removal, plus a secondary `Dictionary<ThingDef, HashSet<ItemGroupKey>>` index for fast AI/UI queries.
-   - **Stackable Items (`def.stackLimit > 1`)**: Merged virtually into a single `Thing` (or `long` quantity) per matching `ItemGroupKey` inside the bucket, bypassing `def.stackLimit` internally and clamping to `[1, def.stackLimit]` when spawned/ejected. 50,000 units of steel occupy 1 object in memory.
-   - **Non-Stackable Items (`def.stackLimit == 1`)**: Stored as `Thing` references inside the bucket's list (for exact fidelity of comps/metadata) with zero per-tick updates on non-perishable items.
-3. **$O(1)$ Cached Aggregates**:
-   - `TotalItemCount` (`long`): sum of all item unit counts, updated incrementally on add/remove. Used directly for refrigeration power calculation.
-   - `TotalMarketValue` (`double`): sum of `MarketValue` across all stored items, updated incrementally on add/remove (with optional periodic refresh if global price modifiers change, or exact calculation via `StatDefOf.MarketValue`). Used directly by `WealthWatcher`.
-   - `PerishableBuckets`: tracks only buckets containing `CompRottable` or temperature-meltable items so non-perishable items (e.g., 50,000 cloth robes) incur **0 CPU cost** during refrigeration/rot checks.
+1. **Hidden Map-Cell Residence (When Spawned)**:
+   - Stored items remain physically spawned on the building's 4 `2x2` footprint cells (`MaxItemsInCell = SafeMaxItemsInCell = 100,000`, `SpaceRemainingFor = SafeSpaceRemaining = 4096`), so vanilla systems (`WorkGiver_DoBill`, `GenClosest`, `ResourceCounter`, `TradeUtility`, `Dialog_FormCaravan`) discover and interact with stored items naturally without custom search overrides.
+   - `VisualAndInteractionPatches` makes stored items resting on `Building_ArchoStorage` cells **100% visually transparent** (suppressing `Thing.Print`, `ThingWithComps.Print`, `MinifiedThing.Print`, `DrawAt`, `DynamicDrawPhaseAt`, `DrawNowAt`, `DrawGUIOverlay`, `OverlayDrawer.DrawOverlay`, `RenderForbiddenOverlay`, `RenderForbiddenBigOverlay`, `DynamicDrawManager.RegisterDrawable`, and `TooltipGiverList.Notify_ThingSpawned`).
+   - `VisualAndInteractionPatches` prevents direct player selection (`GenUI.ThingsUnderMouse`, `Selector.SelectableObjectsAt`, `Selector.SelectableObjectsUnderMouse`, `Selector.SelectInternal`).
+   - During `Building_ArchoStorage.GetGizmos()`, `StoredThingGizmoPolicy.BeginSuppressScope()` suppresses `SlotGroup.HeldThings` (avoiding $O(N)$ per-item gizmo generation) and filters out `Command_SelectStorage`.
+2. **4-Cell Stack Balancing & Beyond-Limit Merging (`ArchoStorageCellLayout` & `StackLimitPatches`)**:
+   - **Stackable Items (`def.stackLimit > 1`)**: Normalized to at most **one stack per footprint cell per `ItemGroupKey`** (up to 4 live stacks per attribute group). When an oversized stack arrives with empty cell slots available, `StorageCatalog.ComputeEvenCellCounts` distributes it evenly across up to 4 cells. Once all 4 footprint cells hold a stack of that `ItemGroupKey`, incoming items merge into the smallest stack via `TryAbsorbStack(incoming, respectStackLimit: false)` (up to `VirtualMergeCap = 1_000_000_000` in `StorageCatalog`).
+   - `ListerMergeables.ShouldBeMergeable` is patched to return `false` for stored items so `WorkGiver_Merge` never loops merging the 4 cell stacks.
+   - **Dynamic Stack-Limit Guard (`StackLimitPatches` + `DynamicStackLimitCoordinator<ThingDef>`)**: Temporarily elevates `ThingDef.stackLimit` to `Thing.stackCount` via a thread-safe, reference-counted `Lease` solely during `Thing.PostMapInit`, `ThingWithComps.PostMapInit`, `Thing.SpawnSetup`, and `ThingWithComps.SpawnSetup` for oversized stored items (running before `OskarPotocki.VFECore`, `OskarPotocki.VanillaExpandedFramework`, and `PipeSystem`), restoring the exact original limit on exit so unstored items are unaffected and stored stacks are never truncated on load.
+   - **Non-Stackable Items (`def.stackLimit == 1`)**: Placed on the least crowded footprint cell and registered as distinct references in `StorageCatalog` (`List<TItem>` paired with `Dictionary<TItem, int> ItemIndices` and swap-with-last removal for $O(1)$ removal).
+3. **Canonical Indexing & $O(1)$ Cached Aggregates (`StorageCatalog<TItem>`)**:
+   - `StorageCatalog<TItem>` maintains `Dictionary<ItemGroupKey, Bucket>` for $O(1)$ insertion, lookup, and removal, plus `Dictionary<string, HashSet<ItemGroupKey>> _keysByDef` and `HashSet<ItemGroupKey> _perishableKeys`.
+   - `TotalItemCount` (`long`): sum of all stored unit counts, maintained incrementally and synchronized via `SyncBucketFromLiveItems(key)` when external code splits or absorbs stacks (`Thing.SplitOff`, `Thing.TryAbsorbStack` postfixes in `TradeAndCaravanPatches`).
+   - `TotalMarketValue` (`double`): sum of `MarketValue` across all stored items, maintained incrementally for $O(B)$ colony wealth evaluation (where $B$ is the number of `Building_ArchoStorage` buildings).
+   - `PerishableBuckets`: tracks only keys containing `CompRottable` or `CompTemperatureDamaged` items so non-perishable items (e.g., 50,000 cloth robes) incur **0 CPU cost** during periodic perishable syncs.
 4. **Thread-Safety & Concurrency Discipline**:
-   - While RimWorld's simulation runs on the main thread, `StorageCatalog` guards structural mutations and snapshot generation with a synchronization lock (or immutable read snapshots for UI rendering) so background diagnostic/UI reads cannot observe torn state.
+   - `StorageCatalog`, `RefrigerationController`, `DynamicStackLimitCoordinator`, and `MapComponent_ArchoStorageRegistry` protect structural mutations with synchronization locks and expose lock-free or immutable read snapshots (`_spawnedSnapshot`, `_storageByCell`, `StorageBucketSnapshot<TItem>`), while `StoredThingGizmoPolicy` uses `[ThreadStatic]` nesting depth.
 
 ### 3.3.2 `ItemGroupKey` Definition
 
-Items are grouped by type (`ThingDef`) and treated as separate entries whenever any gameplay-relevant attribute differs:
-- `ThingDef` (`def`)
-- `ThingDef` (`stuffDef`, null if not stuffed)
-- `QualityCategory?` (from `CompQuality`)
-- `int HitPoints` (when `def.useHitPoints` is true)
-- `bool WornByCorpse` (tainted apparel flag)
-- `bool Biocoded` / `biocodedPawnId` (from `CompBiocodable`)
-- `ThingStyleDef` / `Color?` (from `CompColorable` / style)
-- `RotStage` (and quantized or exact rot progress bucket if `CompRottable`)
-- `Ingredients` hash/set (for meals with `CompIngredients`, when applicable)
-- `InnerThingDef` (if minified or wrapped container)
+`ItemGroupKey` (constructed by `ItemGroupKeyFactory.Create(Thing)`) groups items by type and separates entries whenever any of the following 13 attributes differ:
+- `DefName` (`string`: `thing.def.defName`)
+- `StuffDefName` (`string?`: `inner.Stuff?.defName`, null if not stuffed)
+- `Quality` (`int?`: from `CompQuality` via `TryGetQuality`)
+- `HitPoints` (`int`: `inner.HitPoints` when `useHitPoints` is true, else `0`)
+- `WornByCorpse` (`bool`: tainted apparel flag)
+- `Biocoded` (`bool`) & `BiocodedPawnId` (`string?`: `CodedPawn?.ThingID ?? CodedPawnLabel` from `CompBiocodable`)
+- `StyleDefName` (`string?`: `StyleDef?.defName`)
+- `ColorArgb` (`int?`: packed ARGB from active `CompColorable` or `Building.PaintColorDef`)
+- `RotStage` (`int`) & `RotBucket` (`int`: `Mathf.Clamp((int)(RotProgressPct * 20f), 0, 20)`, 5% quantization)
+- `IngredientsSignature` (`string?`: sorted comma-separated ingredient `defName`s from `CompIngredients`)
+- `InnerThingDefName` (`string?`: inner `defName` when wrapped, e.g., `MinifiedThing`)
 
 ### 3.3.3 Complexity Summary
 
 | Operation | Time Complexity | Space Complexity | Notes |
 |---|---|---|---|
-| Ingest item (haul in) | $O(1)$ amortized | $O(1)$ per distinct item, $O(1)$ for stackables | Instant cell clearance |
-| Power calculation | $O(1)$ | $O(1)$ | Reads cached `TotalItemCount` |
-| Wealth calculation | $O(1)$ | $O(1)$ | Reads cached `TotalMarketValue` |
-| AI search by `ThingDef` | $O(1)$ per building | $O(\text{distinct defs})$ | Via `MapComponent_ArchoStorageRegistry` |
+| Ingest item (`IngestThing`) | $O(1)$ amortized | $O(1)$ per distinct item, $O(1)$ per cell stack for stackables | Places/merges onto 4 cells and syncs at most 4 cell stacks |
+| Remove exact item (`RemoveExactItem`) | $O(1)$ | $O(1)$ | `Dictionary<TItem, int>` + swap-with-last removal |
+| Power evaluation | $O(1)$ | $O(1)$ | Fixed `1,200 W` check every `120` ticks |
+| Map cell lookup | $O(1)$ | $O(\text{map cells})$ | Lock-free array index lookup in `MapComponent_ArchoStorageRegistry` |
+| Wealth calculation | $O(B + M)$ | $O(1)$ | $B$ = spawned cores, $M$ = minified cores; reads cached `TotalMarketValue` |
 | Search Window filter | $O(G)$ | $O(G)$ | $G$ = distinct `ItemGroupKey` groups, virtualized scroll draws only visible rows |
-| Load (`ExposeData`) | $O(N)$ | $O(N)$ | Single pass on save load to populate `StorageCatalog` |
+| Load / Reconcile | $O(N)$ | $O(N)$ | Single pass on `Map.FinalizeInit` / `PostLoadInit` to populate `StorageCatalog` |
 
 ### 3.3.4 Multi-Pawn Concurrency (Storing, Searching, Retrieving)
 
-- **Multiple Pawns Storing Simultaneously**:
-  - When a Pawn delivers an item to any cell of `Building_ArchoStorage`, `Notify_ReceivedThing` immediately absorbs the item into `StorageCatalog` and `ThingOwner`, leaving the cell empty.
-  - Patch `StoreUtility.NoStorageBlockersIn` and `ReservationManager` (or `WorkGiver_HaulGeneral`) for `Building_ArchoStorage` cells so multiple Pawns can simultaneously reserve and haul items to the storage without a single-Pawn cell reservation lock blocking other haulers.
-- **Multiple Pawns Searching & Retrieving Simultaneously**:
-  - `MapComponent_ArchoStorageRegistry` indexes all active `Building_ArchoStorage` buildings on a map by `ThingDef` and `ThingRequestGroup`.
-  - Harmony bridges expose stored items to vanilla searchers (`WorkGiver_DoBill`, `GenClosest.ClosestThingReachable`, `ResourceCounter`, `TradeUtility` when near an Orbital Trade Beacon, and `Dialog_FormCaravan` / `TransferableUtility`).
-  - **Virtual Reservations**: When a Pawn reserves items for a job (bill, eating, doctoring, fueling, construction, equipping), `StorageCatalog` records a `VirtualReservation(jobId, pawn, bucketKey, count)` reducing available unreserved count without prematurely spawning items on the map.
-  - **On-Demand Extraction**: When the Pawn reaches the storage (`StartCarry` / pickup toil), the exact reserved item/quantity is extracted from `ThingOwner` and placed directly into the Pawn's carry tracker (or spawned at the building's interaction cell). If a job is canceled mid-walk, only the `VirtualReservation` is released—zero floor clutter is left behind.
+- **Multiple Pawns Storing Simultaneously (`StorageHaulAndSearchPatches`)**:
+  - `Building_Storage.SpaceRemainingFor`, `GridsUtility.GetItemStackSpaceLeftFor`, `Building_Storage.Accepts`, and `StoreUtility.NoStorageBlockersIn` allow multiple haulers to reserve and haul items to `Building_ArchoStorage` cells concurrently without single-stack or single-cell occupancy blocks.
+  - `ReservationManager.CanReserve` and `ReservationManager.Reserve` allow cell-target reservations on `Building_ArchoStorage` cells without locking out other haulers.
+  - On arrival/drop, `Notify_ReceivedThing` invokes `IngestThing` -> `ArchoStorageCellLayout.PlaceOrMergeOnCells` to organize/merge onto the 4 cells and suppress visuals.
+- **Multiple Pawns Searching & Retrieving Simultaneously (`StorageHaulAndSearchPatches`)**:
+  - Because items reside physically on the building's `SlotGroup` cells, vanilla AI (`WorkGiver_DoBill`, `GenClosest`, etc.) finds them automatically.
+  - **Virtual Reservations**: `ReservationManager.CanReserve`, `CanReserveStack`, `Reserve`, `Release`, `ReleaseClaimedBy`, and `ReservedBy` map thing-target reservations inside `Building_ArchoStorage` to `StorageCatalog.TryReserve(job.loadID, pawnId, key, qty)`, preventing single-pawn lockouts on merged stacks and tracking per-job reserved quantities without prematurely moving or splitting items.
+  - **Pickup Toil Wrapping & Stack Substitution**: `Toils_Haul.StartCarryThing`, `Toils_Ingest.PickupIngestible`, `Toils_Tend.PickupMedicine`, and both overloads of `Toils_Haul.TakeToInventory` are postfixed to release the job's `VirtualReservation` on arrival and automatically substitute an equivalent live stack from a nearby `Building_ArchoStorage` if the originally targeted stack was merged or consumed while the pawn was walking.
+  - **Trade & Caravan Stack Normalization (`TradeAndCaravanPatches`)**: `Pawn_TraderTracker.GiveSoldThingToTrader` and `TradeShip.GiveSoldThingToTrader` prefixes extract oversized stacks via `ExtractStacksForTrade` (or split chunks) so delivered stacks never exceed `def.stackLimit`.
 
 ## 3.4 Power & Refrigeration System
 
-- **Power Consumption Rules**:
+- **Power Consumption Rules (`RefrigerationController`)**:
   - `RefrigerationSwitch == OFF`: Consumes **0 W**. Storing items itself requires no power.
-  - `RefrigerationSwitch == ON`: Consumes a fixed **1,200 W** regardless of item count (`PowerOutput = -1200` W).
+  - `RefrigerationSwitch == ON`: Consumes a fixed **1,200 W** (`FixedWatts = 1200.0f`) regardless of item count (`PowerOutput = -1200` W).
 - **Power Deficit / Brownout Handling (Anti-Oscillation)**:
-  - Refrigeration is **active** (`isRefrigerating == true`) only when:
-    1. `RefrigerationSwitch == true`, AND
-    2. The building is connected to a `PowerNet`, AND
-    3. The `PowerNet` can sustain the required load (`1,200` W) without total grid consumption exceeding generation (checked via `CompPowerTrader.PowerOn` and `PowerNet` surplus/battery check).
-  - **When consumption exceeds generation**:
-    - `isRefrigerating` transitions to `false`, `PowerOutput` drops to `0` W (or minimal standby `0` W so the storage does not lock the rest of the colony's grid in a permanent brownout loop), and the building switches to the **OFF** texture.
-    - While suspended due to insufficient power, the building periodically (e.g., every `120` ticks) queries its `PowerNet` available generation surplus (`netGeneration - otherConsumption`). Only when available surplus `>= 1,200` W (generation exceeds consumption by enough to power the storage) does `isRefrigerating` transition back to `true` and resume drawing `1,200` W.
+  - Evaluated every `120` ticks (`PowerEvalIntervalTicks`) and immediately on `SpawnSetup` or switch toggle:
+    - Computes `netSurplusWatts = net.CurrentEnergyGainRate() / CompPower.WattsToWattDaysPerTick`.
+    - Suspends (`IsRefrigerating = false`, `PowerOutput = 0` W, switches to OFF texture and turns off `CompArchoGlower`) if unspawned, switch is OFF, `PowerNet == null`, `!net.HasActivePowerSource`, `!compPowerOn`, or `netSurplusWatts < -0.01f`.
+    - When suspended while switch is ON, resumes (`IsRefrigerating = true`, `PowerOutput = -1200` W, switches to ON texture and lights `CompArchoGlower`) only when `netSurplusWatts >= 1200.0f` (generation exceeds consumption by at least the full `1,200 W` demand).
 - **Rotting & Melting Mechanics**:
-  - **When `isRefrigerating == true`**: Rotting (`CompRottable`) and melting/heat spoilage are completely halted.
-  - **When `isRefrigerating == false`**: Rotting and melting start or continue at the ambient temperature of the building's cell/room.
-  - **Lazy Delta Simulation**: Track `unrefrigeratedTicks` / `lastTempCheckTick` on `PerishableBuckets`. Whenever refrigeration turns OFF -> ON, on `DeSpawn` (including Uninstall), on `SpawnSetup` (including Reinstall, evaluating elapsed unrefrigerated ticks while minified using ambient temperature if available or safe fallback), or when a perishable item is inspected in the UI or retrieved/extracted, apply the elapsed unrefrigerated rot/melt delta in batch, plus a periodic staggered check (e.g., every `250` ticks) only on `PerishableBuckets` so items that fully rot away are destroyed/handled accurately without per-tick overhead on non-perishables.
+  - **Spawned Items (`VisualAndInteractionPatches`)**:
+    - When `IsRefrigerating == true`: Harmony prefixes on `CompRottable.CompTickRare`, `CompRottable.CompTickInterval`, `CompTemperatureDamaged.CompTick`, and `CompTemperatureDamaged.CompTickRare` return `false`, completely halting rotting and heat/melting damage.
+    - When `IsRefrigerating == false`: Native RimWorld ticks progress rot and temperature damage at the room's ambient temperature. Every `250` ticks (`PerishableTickInterval`), `SyncPerishableBucketsOnMap()` iterates only `PerishableBuckets` to re-index items whose `RotStage`/`RotBucket` changed or remove spoiled/destroyed items.
+  - **Stashed Items While Minified (`WealthAndResourcePatches` & `Building_ArchoStorage`)**:
+    - `_innerContainer.dontTickContents = true` prevents unspawned ticking; `ThingOwnerUtility.ContentsSuspended` (`true`) and `ThingOwnerUtility.TryGetFixedTemperature` (`-10f` °C) report cryo-stasis while `IsRefrigerating == true`.
+    - On reinstall (`SpawnSetup` with `!respawningAfterLoad`), if `!RefrigerationSwitchEnabled` and `_lastRotProcessedTick > 0`, `ProcessStashedPerishableDelta` advances `CompRottable.RotProgress` using `GenTemperature.RotRateAtTemperature` and ticks `CompTemperatureDamaged.CompTickRare` (up to 24 steps), removing any spoiled/destroyed items.
 
 ## 3.5 Colony Wealth & Resource Integration
 
-- **Wealth Count Switch**:
+- **Wealth Count Switch (`WealthAndResourcePatches`)**:
   - Default: `ON` (`true`).
-  - When `ON`: `TotalMarketValue` of all stored items is included in `WealthWatcher.wealthItems` in $O(1)$ time via a Harmony patch on `WealthWatcher.ForceRecount` (preventing vanilla recursive traversal of 50,000 items inside `IThingHolder`—both when spawned on the map and when wrapped inside a `MinifiedThing`—and instead adding `TotalMarketValue` directly).
-  - When `OFF`: Stored items are excluded from `WealthWatcher.wealthItems` (contributes `0` wealth), both when spawned and when minified.
-  - Toggling the switch triggers `map.wealthWatcher.ForceRecount()` (or marks wealth dirty) so the colony wealth readout updates immediately.
+  - `WealthWatcher.WealthItemsFilter` prefix returns `false` for `Building_ArchoStorage`, `MinifiedThing` wrapping `Building_ArchoStorage`, and spawned stored items on `Building_ArchoStorage` cells.
+  - `WealthWatcher.CalculateWealthItems` prefix/finalizer + `ListerThings.ThingsInGroup` postfix filters stored cell items out of `ThingRequestGroup.HaulableEver` during wealth recount so per-item `MarketValue` traversal is skipped.
+  - `WealthWatcher.CalculateWealthItems` postfix adds `MapComponent_ArchoStorageRegistry.GetTotalSpawnedTrackedWealth()` (sum of `Catalog.TotalMarketValue` for spawned cores with `WealthCountEnabled == true`) plus `(float)innerStorage.Catalog.TotalMarketValue` for any `MinifiedThing` wrapping `Building_ArchoStorage` with `WealthCountEnabled == true`.
+  - When `WealthCountEnabled == false`, stored items contribute `0` wealth (both when spawned and when minified).
+  - Toggling the switch calls `map.wealthWatcher.ForceRecount(allowDuringInit: false)` when `Current.ProgramState == ProgramState.Playing`.
 - **Resource Counter**:
-  - Harmony patch on `ResourceCounter.UpdateResourceCounts` includes stored `ThingDef` counts from `StorageCatalog` for spawned `Building_ArchoStorage` instances (via `MapComponent_ArchoStorageRegistry`) so colony stockpile totals on the left HUD remain accurate; uninstalled (`MinifiedThing`) instances are excluded until reinstalled.
+  - Because stored items remain physically spawned on `Building_ArchoStorage`'s `SlotGroup` cells while placed on the map, RimWorld's native `ResourceCounter` counts them automatically while spawned and excludes them automatically when uninstalled (`MinifiedThing`).
+  - `Building_ArchoStorage` triggers `map?.resourceCounter?.UpdateResourceCounts()` on `SpawnSetup`, `DeSpawn`, `Destroy`, `IngestThing`, `ExtractItems`, `ExtractStacksForTrade`, and `NotifyInternalThingMutated`.
 
 ## 3.6 Command Palette (Gizmos) & Multi-Selection Behavior
 
-In addition to vanilla `Building_Storage` gizmos (Storage filter settings, Copy/Paste settings, Link settings, Uninstall, Deconstruct), `Building_ArchoStorage.GetGizmos()` provides:
+In addition to vanilla `Building_Storage` gizmos (Storage filter settings, Copy/Paste settings, Link settings, Uninstall, Deconstruct), `Building_ArchoStorage.GetGizmos()` suppresses `SlotGroup.HeldThings` via `StoredThingGizmoPolicy.BeginSuppressScope()` and filters out `Command_SelectStorage` gizmos, then yields:
 
 1. **Check Contents (`Command_Action`)**:
    - Icon: `UI/Commands/CheckContents`
-   - Action: Opens the Search Window (`Dialog_ArchoStorageSearch`). If one building is selected, inspects that building. If multiple `ArchoStorage` buildings are selected, aggregates their contents (retrieving from the owning building).
-2. **Wealth Count Switch (`Command_Toggle`)**:
+   - Action: Opens `Dialog_ArchoStorageSearch` for all selected spawned `Building_ArchoStorage` cores (via `ArchoStorageSelectionUtility.CollectSelectedBuildings`).
+2. **Wealth Count Switch (`Command_ArchoToggle`, `ArchoSwitchKind.WealthCount`)**:
    - Icon: `UI/Commands/WealthCount`
    - Default: `ON` (`true`)
-   - Action: Toggles `wealthCountEnabled`.
-3. **Refrigeration Switch (`Command_Toggle`)**:
+   - Action: Toggles `WealthCountEnabled`.
+3. **Refrigeration Switch (`Command_ArchoToggle`, `ArchoSwitchKind.Refrigeration`)**:
    - Icon: `UI/Commands/Refrigeration`
    - Default: `ON` (`true`)
-   - Action: Toggles `refrigerationEnabled`, recalculates power demand, updates `isRefrigerating` and building graphic.
-4. **Forbid Switch (`Command_Toggle`)**:
-   - Icon: Vanilla forbid icon (`TexCommand.ForbidOff` / `TexCommand.ForbidOn` with toggle state)
+   - Action: Toggles `RefrigerationSwitchEnabled`, recalculates power demand, updates `IsRefrigerating`, building graphic, and `CompArchoGlower`.
+4. **Forbid Switch (`Command_ArchoToggle`, `ArchoSwitchKind.ForbidOnRetrieve`)**:
+   - Icon: Vanilla `TexCommand.ForbidOff` (with `Command_Toggle` checkbox state)
    - Default: `ON` (`true`)
-   - Action: Toggles `forbidOnRetrieve`.
+   - Action: Toggles `ForbidOnRetrieveEnabled`.
 
 ### Multi-Selection Switch Rules
 
-When multiple `Building_ArchoStorage` objects are selected simultaneously:
-- **Mixed-State Display Rule**: For each switch (`Wealth Count`, `Refrigeration`, `Forbid`), if any selected building has a different boolean value from the others, the command button's active state **must evaluate to `false` ("OFF")**. It evaluates to `true` ("ON") only when **all** selected buildings have that switch `ON`.
-- **Synchronized Toggle Rule**: Clicking a switch button toggles all selected buildings uniformly to the new target state:
-  - If treated as `OFF` (all OFF or mixed), clicking sets **all** selected buildings to `ON` (`true`).
-  - If treated as `ON` (all ON), clicking sets **all** selected buildings to `OFF` (`false`).
-  - Implementation note: Override `Command_Toggle` grouping (`GroupsWith` / `MergeWith` / custom `Command_ArchoToggle`) so RimWorld invokes the toggle handler once across the full selected set rather than inverting each building independently.
+When multiple `Building_ArchoStorage` objects are selected simultaneously (`Command_ArchoToggle`, `ArchoStorageSelectionUtility`, `MultiSelectSwitchEvaluator`):
+- **Mixed-State Display Rule**: `activateIfAmbiguous = false`; for each switch, if any selected building has a different boolean value from the others, the command button's active state evaluates to `false` ("OFF"). It evaluates to `true` ("ON") only when **all** selected buildings have that switch `ON`.
+- **Synchronized Toggle Rule**: `GroupsWith` groups toggles of the same `ArchoSwitchKind`, and `InheritInteractionsFrom` returns `false` so clicking executes `ApplyBulkToggle()` once across all selected buildings:
+  - If treated as `OFF` (all OFF or mixed), sets **all** selected buildings to `ON` (`true`).
+  - If treated as `ON` (all ON), sets **all** selected buildings to `OFF` (`false`).
 
 ## 3.7 Search Window for Stored Items (`Dialog_ArchoStorageSearch`)
 
-Opening via **Check Contents** displays a modal/resizable RimWorld `Window` containing:
+Opening via **Check Contents** displays a non-pausing, draggable, resizable RimWorld `Window` (`InitialSize = (880, 640)`, refreshing entries every `30` ticks) containing:
 
 1. **Keyword Search**:
-   - Text input field with clear (`X`) button.
-   - Matches case-insensitively against item label, `defName`, `stuffDef.label`, and description text.
+   - Text input field with placeholder and `Clear` button.
+   - Matches case-insensitively against item display label (`LabelNoCount`), inner `defName`, `Stuff.label`, and `DescriptionFlavor`.
 2. **Category Filter**:
-   - Dropdown button listing `All` plus relevant `ThingCategoryDef` categories present in the storage (hierarchical or flat sorted list).
+   - Dropdown button listing `All categories` plus sorted `ThingCategoryDef` categories present in the inspected storage cores.
 3. **Selectable Item List**:
-   - Virtualized scroll list (`ListView` drawing only visible row indices) displaying each `ItemGroupKey` entry:
+   - Virtualized scroll list (drawing only visible row indices at `RowHeight = 32f`) displaying each `(Owner, ItemGroupKey)` entry:
      - Item icon (`Widgets.ThingIcon`)
-     - Item display label (including stuff, quality, HP% when damaged, tainted/biocoded tags)
-     - Available quantity (`count`, minus any active `VirtualReservation`s, or total with reserved indicator)
+     - Item display label (`LabelNoCount`, including stuff, quality, tainted/biocoded tags)
+     - Available quantity (`AvailableCount`, plus `({ReservedCount} reserved)` suffix when `ReservedCount > 0`)
    - Clicking a row selects it and populates the right-hand detail pane.
 4. **Item Description**:
-   - Scrollable text area showing the selected item's description (`Thing.DescriptionFlavor` / `def.description`).
+   - Scrollable text area showing `Representative.DescriptionFlavor`.
 5. **Item Attribute Summary**:
-   - Structured key-value summary of the selected item group:
-     - Category, Material/Stuff, Quality, Hit Points (`hp / maxHp`), Market Value (unit & group total), Mass, Tainted/Biocoded flags, Rot stage / time remaining (if perishable), and key combat/apparel/nutrition stats if applicable.
+   - Cached structured key-value summary of the selected item group:
+     - Category, Material/Stuff (if present), Quality (if present), Hit Points (`hp / maxHp` when `useHitPoints`), Market Value (unit & group total), Mass (`kg`), Stack Limit, Tainted (if `WornByCorpse`), Biocoded (if `Biocoded`), Freshness (`Stage` + `RotProgressPct` if `CompRottable`), Nutrition (if `IsIngestible` and `> 0`), and Armor Sharp/Blunt/Heat (if `IsApparel`).
 6. **"Show Details" ("i" Info) Button**:
-   - Standard `Widgets.InfoCardButton` positioned in the detail header.
-   - Opens `Dialog_InfoCard` for the selected representative `Thing`. Enabled only when an item is selected.
+   - Standard `Widgets.InfoCardButton` positioned in the detail header for `innerThing` (`rep.GetInnerIfMinified()`).
 7. **Quantity Input Field ("Quantity")**:
-   - Numeric integer text input field.
-   - **Explicit UI Notice**: Displays a clear label/caption directly adjacent to the field: *"Empty or 0 = retrieve 1 stack"* (localized via `ArchoStorage_Keys.xml`).
-   - **Validation & Clamping**:
-     - Stackable items (`def.stackLimit > 1`): Accepts `0`..`min(def.stackLimit, availableCount)`. If empty or `0`, resolves to `min(def.stackLimit, availableCount)` (1 stack). Values exceeding `min(def.stackLimit, availableCount)` are clamped to 1 stack max.
-     - Non-stackable items (`def.stackLimit == 1`): 1 stack = 1 item. Empty, `0`, or `1` all resolve to `1`.
+   - Numeric integer text input field filtered via `QuantityResolver.SanitizeNumericInput` (disabled and fixed to `"1"` when `stackLimit == 1`).
+   - **Explicit UI Notice**: Displays *"Empty or 0 = retrieve 1 stack (max {0})"* directly adjacent to the field (`ArchoStorage_QuantityNotice`).
+   - **Validation & Clamping (`QuantityResolver.ResolveRetrieveQuantity`)**:
+     - Stackable items (`def.stackLimit > 1`): Empty or `<= 0` resolves to `min(def.stackLimit, availableCount)` (1 stack). Explicit positive values clamp to `min(parsed, min(def.stackLimit, availableCount))`.
+     - Non-stackable items (`def.stackLimit == 1`): Resolves to `1` when `availableCount > 0`.
 8. **"Retrieve" Button**:
-   - **Enabled condition**: Only when an item is selected from the list (and `availableCount > 0`).
+   - **Enabled condition**: `availableCount > 0`.
    - **Behavior**:
-     - Resolves target quantity `qty` (per Quantity field rules).
-     - Extracts `qty` units from the owning `Building_ArchoStorage`'s `ThingOwner` and `StorageCatalog`.
-     - Spawns/places the item(s) around the owning storage building (`GenPlace.TryPlaceThing(..., ThingPlaceMode.Near)`).
-     - Applies the building's **Forbid Switch**:
-       - `Forbid Switch == ON`: calls `thing.SetForbidden(true, false)` (forbidden).
-       - `Forbid Switch == OFF`: calls `thing.SetForbidden(false, false)` (allowed).
+     - Resolves target quantity via `QuantityResolver.ResolveRetrieveQuantity`.
+     - Calls `Building_ArchoStorage.RetrieveAndSpawn`: extracts stack-limit-clamped chunks and places them via `GenPlace.TryPlaceThing(..., ThingPlaceMode.Near)` anchored at `ArchoStorageCellLayout.FindAdjacentOutsideCell` (outside `ownRect` and any other `Building_ArchoStorage` footprint so retrieved items are never re-absorbed).
+     - Applies the building's **Forbid Switch** (`stack.SetForbidden(_forbidOnRetrieveEnabled, warnOnFail: false)`).
 9. **"Equip" Button**:
-   - **Enabled condition**: Only when an item is selected **AND** the item is equippable (`def.IsWeapon` / `CompEquippable` or `def.IsApparel`).
+   - **Enabled condition**: `availableCount > 0` **AND** `IsEquippableItem(rep)` (`def.IsApparel || def.IsWeapon || TryGetComp<CompEquippable>() != null`).
    - **Behavior**:
-     - Opens a `FloatMenu` dropdown listing eligible colonists on the map (player-faction colonists capable of equipping/wearing the item, e.g., not downed/dead, and meeting apparel/weapon capability checks such as non-violent check for weapons).
-     - Selecting a colonist creates a `VirtualReservation` (or extracts and places near the storage) and issues an ordered `Job` (`JobDefOf.Equip` / `JobDefOf.Wear` or `ArchoStorage_EquipFromStorage`) to that colonist via `pawn.jobs.TryTakeOrderedJob`.
+     - Opens a `FloatMenu` listing eligible spawned player colonists (`FreeColonistsSpawned`, not dead/downed, `ApparelUtility.HasPartsToWear` for apparel, not `WorkTags.Violent`-disabled for weapons, biocoding check).
+     - Issues ordered job `ArchoStorage_EquipFromStorage` (`JobDriver_EquipFromStorage`), which reserves 1 unit via `VirtualReservation`, walks to the storage, extracts 1 unit on arrival via `ExtractForPawnJob`, and wears the apparel or equips the weapon as primary.
 10. **"Equip as Sidearm" Button**:
-    - **Enabled condition**: Only when:
-      1. An item is selected, **AND**
-      2. The item is equippable as a sidearm (`def.IsWeapon` / `CompEquippable` and accepted by Simple Sidearms), **AND**
-      3. Either **Simple Sidearms** or **Simple Sidearms - Reworked** is active.
+    - **Enabled condition**: `availableCount > 0` **AND** `ISidearmBridge.IsValidSidearmItem(rep)` (`IsSidearmModActive && rep is ThingWithComps && (def.IsWeapon || TryGetComp<CompEquippable>() != null)`).
     - **Behavior**:
-      - Opens a `FloatMenu` dropdown listing eligible colonists on the map.
-      - Selecting a colonist extracts/reserves 1 unit and commands the colonist to equip the item as a sidearm through the `ISidearmBridge` adapter.
+      - Opens a `FloatMenu` listing colonists eligible via `ISidearmBridge.CanPawnEquipSidearm` (checking colonist status, non-violent tag, biocoding, and compiled `CanCarrySidearm` delegate when available).
+      - Issues ordered job `ArchoStorage_EquipSidearmFromStorage` (`JobDriver_EquipSidearmFromStorage`), which reserves 1 unit, walks to storage, extracts 1 unit on arrival, and equips it as a sidearm via `ReflectionSidearmBridge.TryEquipAsSidearm`.
 
 ---
 
@@ -345,38 +363,53 @@ Opening via **Check Contents** displays a modal/resizable RimWorld `Window` cont
 
 | Class / Interface | Responsibility |
 |---|---|
-| `ArchoStorageMod` | Mod entry point (`Mod`), initializes Harmony patches and optional `ISidearmBridge` detection at startup. |
-| `Building_ArchoStorage` | `Building_Storage` + `IThingHolder` subclass; manages `ThingOwner`, `StorageCatalog`, switch states, `ExposeData`, gizmos, cell ingestion (`Notify_ReceivedThing`), `DeSpawn` (preserving contents on Uninstall), and `Destroy` (destroying stored contents on `DestroyMode.Deconstruct`). |
-| `StorageCatalog` | Pure/isolated in-memory indexer (`Dictionary<ItemGroupKey, ItemBucket>`); maintains `$O(1)$` `TotalItemCount`, `TotalMarketValue`, `PerishableBuckets`, and `VirtualReservation`s. |
-| `ItemGroupKey` | Immutable value-object (`readonly record struct` / `IEquatable<ItemGroupKey>`) capturing `ThingDef`, `Stuff`, `Quality`, `HitPoints`, `Tainted`, `Biocoded`, `Style`, `RotStage`, etc. |
-| `RefrigerationController` | Encapsulates fixed power demand calculation (`1,200 W`), `PowerNet` surplus hysteresis, `isRefrigerating` state, and lazy delta rot/melt progression. |
-| `MapComponent_ArchoStorageRegistry` | Per-map registry mapping `ThingDef` / `ThingRequestGroup` to `Building_ArchoStorage` instances for `$O(1)$` Pawn item discovery. |
-| `Dialog_ArchoStorageSearch` | RimWorld `Window` implementing search, category filter, virtualized list, item details/attributes, quantity input, Retrieve, Equip, and Equip as Sidearm actions. |
-| `Command_ArchoToggle` | Custom `Command_Toggle` handling multi-selection mixed-state ("treated as OFF") evaluation and synchronized bulk toggle. |
-| `ISidearmBridge` / `ReflectionSidearmBridge` | Soft-dependency adapter detecting Simple Sidearms / Simple Sidearms - Reworked via `LoadedModManager` / reflection with no hard DLL dependency. |
-| `ArchoStorage/Patches/*` | Focused Harmony patches (`BuildingStatsPatches`, `WealthAndResourcePatches`, `StorageHaulAndSearchPatches`, `TradeAndCaravanPatches`) for hiding `MaxHitPoints` on `ArchoStorage_Core`, `WealthWatcher` (including `MinifiedThing`-wrapped `Building_ArchoStorage`), `ResourceCounter`, `StoreUtility`, `WorkGiver_DoBill`, `GenClosest`, `TradeUtility`, and `TransferableUtility`. |
+| `ArchoStorageMod` | Mod entry point (`Mod`), initializes `ReflectionSidearmBridge` and applies Harmony patches at startup. |
+| `Building_ArchoStorage` | `Building_Storage` subclass (`IThingHolder`, `IThingHolderTickable`, `IThingHolderEvents<Thing>`); coordinates map-cell storage, `_innerContainer` (for Uninstall/legacy migration), `_catalog`, switch states, `ExposeData`, gizmos, `DeSpawn`, and `Destroy`. |
+| `ArchoStorageCellLayout` | Internal static helper managing physical 4-cell placement/balancing, stack merging, map-cell reconciliation, visual cache cleanup, and adjacent drop-cell selection. |
+| `ArchoStorageSelectionUtility` | Shared helper collecting selected `Building_ArchoStorage` instances and evaluating combined selection states without allocations. |
+| `RimWorldItemAdapter` | `IItemAdapter<Thing>` bridging `Thing` stack counts, limits, market values, unlimited merging, and stack splitting to `StorageCatalog<Thing>`. |
+| `ItemGroupKeyFactory` | Extracts `ItemGroupKey` attributes and classifies perishable items (`CompRottable` / `CompTemperatureDamaged`) from `Thing`s. |
+| `Command_ArchoToggle` | Custom `Command_Toggle` implementing mixed-state ("treated as OFF") display and single-shot synchronized bulk toggle across multi-selected cores. |
+| `CompArchoGlower` / `CompProperties_ArchoGlower` | `CompGlower` subclass emitting cyan glow only while the parent core is spawned and actively refrigerating. |
+| `MapComponent_ArchoStorageRegistry` | Per-map registry maintaining an $O(1)$ lock-free `_storageByCell` lookup grid, `_spawnedSnapshot`, `GetTotalSpawnedTrackedWealth()`, and post-load `FinalizeInit()` reconciliation. |
+| `StorageCatalog<TItem>` | Thread-safe, $O(1)$-indexed catalog (`Dictionary<ItemGroupKey, Bucket>` + `ItemIndices` swap-with-last); maintains `TotalItemCount`, `TotalMarketValue`, `PerishableGroupCount`, `VirtualReservation`s, and `ComputeEvenCellCounts`. |
+| `ItemGroupKey` | Immutable `readonly struct` (`IEquatable<ItemGroupKey>`) with precomputed hash capturing 13 gameplay-relevant item attributes. |
+| `VirtualReservation` | Immutable `readonly struct` tracking `(JobId, PawnId, Key, Quantity)` claims on stored buckets. |
+| `RefrigerationController` | Thread-safe state machine managing fixed `1,200 W` demand and anti-oscillation brownout hysteresis. |
+| `MultiSelectSwitchEvaluator` | Pure domain evaluator for multi-selection combined switch state and next toggle target. |
+| `QuantityResolver` | Pure domain helper for digit sanitization and 1-stack-clamped retrieval quantity resolution. |
+| `BuildingStatPolicy` | Pure domain policy hiding `MaxHitPoints` for HP-less `ArchoStorage` definitions. |
+| `DynamicStackLimitCoordinator<TDef>` | Thread-safe, reference-counted coordinator temporarily elevating `ThingDef.stackLimit` around oversized item lifecycle hooks. |
+| `StoredThingGizmoPolicy` | Thread-local suppression scope policy hiding stored-item `SlotGroup.HeldThings` and `Command_SelectStorage` gizmos during `GetGizmos()`. |
+| `ISidearmBridge` / `ReflectionSidearmBridge` / `SidearmDelegateCompiler` | Soft-dependency adapter and Expression-Tree delegate compiler supporting Simple Sidearms and Simple Sidearms - Reworked with zero compile-time dependency or runtime reflection overhead. |
+| `JobDriver_ArchoStorageEquipBase` / `JobDriver_EquipFromStorage` / `JobDriver_EquipSidearmFromStorage` | Job drivers that reserve 1 unit, walk to storage, extract on arrival, and equip/wear or assign as sidearm. |
+| `Dialog_ArchoStorageSearch` | RimWorld `Window` providing search, category filtering, virtualized list, attribute summary, info card button, quantity input, Retrieve, Equip, and Equip as Sidearm actions. |
+| `ArchoStorage/Patches/*` | Six focused Harmony patch classes: `BuildingStatsPatches`, `StackLimitPatches`, `StorageHaulAndSearchPatches`, `TradeAndCaravanPatches`, `VisualAndInteractionPatches`, and `WealthAndResourcePatches`. |
 
 ## 4.2 Serialization (`ExposeData`) Schema
 
 `Building_ArchoStorage.ExposeData()` persists:
 - `base.ExposeData()` (position, rotation, `StorageSettings`, etc.; no hit points because `useHitPoints` is `false`)
-- `innerContainer` (`Scribe_Deep.Look`)
+- `_innerContainer` (`Scribe_Deep.Look(..., "innerContainer", this)`)
 - `wealthCountEnabled` (`Scribe_Values`, default `true`)
 - `refrigerationEnabled` (`Scribe_Values`, default `true`)
-- `forbidOnRetrieveEnabled` (`Scribe_Values`, default `true`)
 - `isRefrigerating` (`Scribe_Values`, default `true`)
-- `lastRotProcessedTick` (`Scribe_Values`, default `0`)
+- `forbidOnRetrieveEnabled` (`Scribe_Values`, default `true`)
+- `_lastRotProcessedTick` (`Scribe_Values`, default `0`)
 
 On `Scribe.mode == LoadSaveMode.PostLoadInit`:
-- Rebuild `StorageCatalog` from `innerContainer` in a single `$O(N)$` pass (runs regardless of whether the building is spawned or inside a `MinifiedThing`).
-- Recompute `TotalItemCount`, `TotalMarketValue`, and `PerishableBuckets`.
-- Register with `MapComponent_ArchoStorageRegistry` upon `SpawnSetup` (when placed or reinstalled on a map).
+- Ensures `_innerContainer` is initialized with `dontTickContents = true`.
+- If `!Spawned` (e.g., inside a `MinifiedThing`), rebuilds `_catalog` directly from `_innerContainer` in a single $O(N)$ pass.
+- If `Spawned`, `SpawnSetup` and `MapComponent_ArchoStorageRegistry.FinalizeInit()` -> `OnMapLoadFinalized()` deploy any legacy/stashed `_innerContainer` items and reconcile `_catalog` from the 4 map cells once all spawned things finish loading, with `StackLimitPatches` protecting oversized stacks during `PostMapInit` and `SpawnSetup`.
 
 ## 4.3 Soft-Dependency Detection for Sidearms
 
-`ReflectionSidearmBridge` checks active mods/assemblies at startup without referencing external DLLs:
-- Detects active mod matching known Simple Sidearms / Simple Sidearms - Reworked package IDs or loaded assembly (`SimpleSidearms` / `PeteTimesSix.SimpleSidearms`).
-- Resolves the sidearm equip/add-to-memory API via cached reflection delegates (`MethodInfo` / `Func<>` compiled once at startup, zero per-frame reflection overhead).
+`ReflectionSidearmBridge` detects active mods and compiles delegates once at startup (`ReflectionSidearmBridge.Initialize()`):
+- Matches active mods against package IDs `petetimessix.simplesidearms` and `dreadarm.simplesidearms` or loaded assemblies `SimpleSidearms` and `Dreadarm.SimpleSidearms`.
+- Uses `SidearmDelegateCompiler` (Expression Trees) to compile:
+  - `Action<Pawn, ThingWithComps>` for `equipSpecificWeapon` / `EquipSidearm` / `TryEquipSidearm` (2-4 parameters).
+  - `Action<Pawn, ThingWithComps>` for `CompSidearmMemory.GetMemoryCompForPawn` + `InformOfAddedSidearm` fallback.
+  - `Func<Pawn, ThingWithComps, bool>` for `StatCalculator` / `SidearmsApi.CanCarrySidearm` (`(ThingDef, Pawn, out reason)` or `(Pawn, ThingWithComps)`).
 - If neither mod is active, `IsSidearmModActive` returns `false` and the "Equip as Sidearm" button stays disabled.
 
 ---
@@ -385,24 +418,29 @@ On `Scribe.mode == LoadSaveMode.PostLoadInit`:
 
 ## 5.1 Automated Unit Tests (`ArchoStorage.Tests`)
 
-Decouple pure C# domain logic from Unity/RimWorld runtime dependencies so unit tests run headless via `dotnet test`:
-- `ItemGroupKeyTests`: Identical items group together; differing quality, stuff, hit points, taint, or biocoding produce distinct keys.
-- `StorageCatalogTests`: Add/remove stackable & non-stackable items; verify `$O(1)` `TotalItemCount`, `TotalMarketValue`, `VirtualReservation` clamping, and 50,000-item insertion/query benchmark completes in milliseconds.
-- `QuantityResolverTests`: Empty/0 resolves to 1 stack (`min(stackLimit, available)`); non-stackable clamps to 1; values above 1 stack clamp properly.
-- `MultiSelectSwitchTests`: Mixed states `[true, false]` evaluate to `false` ("OFF") and toggle all targets to `true`; `[true, true]` evaluates to `true` and toggles all to `false`.
-- `RefrigerationControllerTests`: 0W when switch OFF; fixed 1,200W when ON; brownout suspends refrigeration and prevents oscillation until generation surplus `>= 1200`.
+Pure C# domain, policy, and compiler logic is decoupled from RimWorld runtime dependencies and verified via `dotnet test` (`Microsoft.Testing.Platform`, MSTest 4.5.3, CI in `.github/workflows/test.yml`):
+- `BuildingStatPolicyTests`: Verifies `MaxHitPoints` hiding policy and validates `Buildings_ArchoStorage.xml` attributes (`thingClass`, `useHitPoints = false`, no `MaxHitPoints`/`damageData`, allows `Buildings`, disallows `Plants` and `ArchoStorage_Core`).
+- `DynamicStackLimitCoordinatorTests`: Verifies no-op within limit, elevation/restoration, nested scope depth tracking, and 16-thread concurrency safety.
+- `ItemGroupKeyTests`: Identical items group together; differing stuff, quality, hit points, taint, biocoding, style, color, rot, ingredients, or inner building produce distinct keys.
+- `MultiSelectSwitchTests`: Mixed states `[true, false]` evaluate to `false` ("OFF") and toggle all targets to `true`; `[true, true]` evaluates to `true` and toggles all to `false`, including allocation-free generic overloads.
+- `QuantityResolverTests`: Empty/0 resolves to 1 stack (`min(stackLimit, available)`); non-stackable clamps to 1; values above 1 stack clamp properly; `SanitizeNumericInput` fast path and long input handling.
+- `RefrigerationControllerTests`: 0W when switch OFF; fixed 1,200W when ON; brownout suspends refrigeration and prevents oscillation until generation surplus `>= 1200`; despawned/disconnected suspension and concurrency safety.
+- `SidearmDelegateCompilerTests`: Verifies Expression-Tree compilation of 2/3/4-arg equip methods, 2/3-arg `CanCarrySidearm` checks, null-safe `CompSidearmMemory` notifications, and thread safety.
+- `StorageCatalogTests`: Stackable virtual merging and clamped extraction, 4-cell `RegisterPlacedItem` + `SyncBucketFromLiveItems`, `ComputeEvenCellCounts`, 50,000 non-stackable insert/remove performance benchmark, `VirtualReservation` clamping/release, `ExtractForTrade`, and concurrent operations.
+- `StoredThingGizmoPolicyTests`: Verifies thread-local suppression scope nesting, underflow safety, `SlotGroup.HeldThings` suppression scope, and `Command_SelectStorage` filtering.
 
 ## 5.2 In-Game Integration & Stress Tests
 
-1. **50,000 Robes Stress Test**: Spawn 50,000 robes into `ArchoStorage_Core`. Verify stable TPS (60 FPS / max speed without stutter), hidden visuals, accurate Search Window scrolling, and `$O(1)` wealth recalculation.
+1. **50,000 Robes Stress Test**: Spawn 50,000 robes into `ArchoStorage_Core`. Verify stable TPS (60 FPS / max speed without stutter), hidden visuals, suppressed stored-item gizmos, accurate Search Window scrolling, and $O(B)$ wealth recalculation.
 2. **Wall-Mounted Item Test**: Place `ArchoStorage_Core` directly adjacent to wall lamps, switches, and coolers on all 4 rotations; verify Pawns install, uninstall, and repair wall-mounted items without pathing/interaction errors.
-3. **Multi-Pawn Concurrency Test**: Assign 10+ Pawns to simultaneously haul items in, cook/craft using stored ingredients, eat stored meals, and equip stored gear; verify zero blocking and zero orphaned floor items on job cancellation.
-4. **Power & Refrigeration Test**: Toggle Refrigeration Switch (verify texture change OFF <-> ON, 0W vs fixed 1,200W); induce grid overload (verify refrigeration disables, texture switches to OFF, items begin rotting/melting, and auto-resumes only when generation exceeds demand).
+3. **Multi-Pawn Concurrency Test**: Assign 10+ Pawns to simultaneously haul items in, cook/craft using stored ingredients, eat stored meals, and equip stored gear; verify zero blocking, automatic pickup stack substitution on merge/consumption, and zero orphaned floor items on job cancellation.
+4. **Power & Refrigeration Test**: Toggle Refrigeration Switch (verify texture change OFF <-> ON, `CompArchoGlower` cyan light, 0W vs fixed 1,200W); induce grid overload (verify refrigeration disables, texture switches to OFF, items begin rotting/melting, and auto-resumes only when generation exceeds demand).
 5. **Wealth & Forbid Switches**: Toggle Wealth Count Switch and verify colony wealth graph/readout changes by exact `TotalMarketValue`; toggle Forbid Switch and verify retrieved items spawn forbidden (ON) vs allowed (OFF).
 6. **Simple Sidearms Test**: Test with neither installed (button disabled), Simple Sidearms installed (button enabled for weapons, equips as sidearm), and Simple Sidearms - Reworked installed (button enabled for weapons, equips as sidearm).
-7. **Uninstall / Reinstall Test**: Store mixed stackable and non-stackable items (and test with 50,000 items), Uninstall `ArchoStorage_Core`, verify no stored items drop on the floor, verify Pawns cannot target the uninstalled storage and TPS/wealth recount stays `$O(1)$`, save/reload while minified, then Reinstall and verify all items, counts, switch states, and storage filters are intact.
+7. **Uninstall / Reinstall Test**: Store mixed stackable and non-stackable items (and test with 50,000 items), Uninstall `ArchoStorage_Core`, verify no stored items drop on the floor (stashed into `_innerContainer`), verify Pawns cannot target the uninstalled storage and TPS/wealth recount stays $O(B + M)$, save/reload while minified, then Reinstall and verify all items, counts, switch states, and storage filters deploy cleanly onto the 4 cells.
 8. **Deconstruct Item Destruction Test**: Store items in `ArchoStorage_Core`, designate and complete **Deconstruct** (not Uninstall), and verify all stored items vanish completely (zero stored items dropped on the map, colony wealth and resource counts reflect their removal).
 9. **No-HP Building Verification**: Inspect `ArchoStorage_Core` both in the Architect InfoCard and when placed on the map; verify no Hit Points / Max Hit Points stat or health bar appears, pawns cannot repair it, and attacks/explosions/fire deal no damage.
+10. **Oversized Stack Load Compatibility Test**: Store > `stackLimit` quantities (e.g., 2,926 bioferrite) in `ArchoStorage_Core`, save, and reload (including with PipeSystem/VFE present); verify stack counts are preserved without load-time truncation while unstored stacks retain vanilla limits.
 
 ## 5.3 Requirements Traceability Matrix
 
@@ -411,7 +449,7 @@ Decouple pure C# domain logic from Unity/RimWorld runtime dependencies so unit t
 | Rotatable textures & Archonexus style, OFF/ON visuals | §2.1, §3.2 |
 | Command palette textures (Check, Wealth, Refrigeration, Forbid) | §2.2, §3.6 |
 | Research (Ultratech, Complex furniture, 5,520 cost) | §3.1 |
-| 2x2 size, wall-mounted item non-obstruction, no HP attribute | §3.2 |
+| 2x2 size, wall-mounted item non-obstruction, no HP attribute | §3.2, §4.1 |
 | Uninstall / Reinstall support (preserve contents) | §2.3, §3.2, §3.4, §3.5, §4.2 |
 | Deconstruct destroys stored items (not Uninstall) | §3.2, §4.1 |
 | Unlimited capacity & 50,000 robes performance | §3.3 |

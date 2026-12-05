@@ -82,7 +82,7 @@ This library aims to create a mod for RimWorld that provides high-capacity stora
 - When items are stored in the object, those items are hidden from view
 - When the object is deconstructed (deconstruct, not uninstall), the stored items are destroyed (vanish)
 - Storing items does not interfere with multiple Pawns searching for, retrieving, or storing items
-- To achieve the above, keeping physical entities on the map and applying "large-stack merging" only to raw materials and general consumables is being considered as one idea, though a better approach should be adopted if available.
+- To achieve the above, stored items are kept as hidden, unselectable physical entities on the object's map cells while spawned, applying 4-cell distribution and beyond-limit stack merging to all stackable items and O(1)-indexed tracking for non-stackables (stashing into an internal container only when uninstalled/minified).
 - Provides a refrigeration function
 - Provides a function to choose whether the market value of stored items is counted toward colony wealth
 - Storing items requires no power. However, when the refrigeration function is enabled, it consumes a fixed 1,200W of power regardless of the number of stored items
@@ -119,7 +119,7 @@ This library aims to create a mod for RimWorld that provides high-capacity stora
     - "Retrieve" button
   - Enable the following button only when an item is selected from the list and the item is equippable:
     - "Equip" button
-  - Enable the following button only when an item is selected from the list, the item is equippable, and either (Simple Sidearms or Simple Sidearms - Reworked) is installed:
+  - Enable the following button only when an item is selected from the list, the item is equippable as a weapon/sidearm, and either (Simple Sidearms or Simple Sidearms - Reworked) is installed:
     - "Equip as Sidearm" button
   - Clicking the "Retrieve" button spawns and ejects the selected item(s) around the object.
   - Clicking the "Equip" button opens a dropdown menu to select a colonist, and the selected colonist equips the item.
