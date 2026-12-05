@@ -749,7 +749,7 @@ namespace ArchoStorage.Core
 
     private void RebuildCatalogFromInnerContainer()
     {
-      _catalog.Clear();
+      var entries = new List<(Thing Item, ItemGroupKey Key, bool IsPerishable)>(_innerContainer.Count);
       for (int i = 0; i < _innerContainer.Count; i++)
       {
         Thing item = _innerContainer[i];
@@ -758,8 +758,10 @@ namespace ArchoStorage.Core
           continue;
         }
 
-        _catalog.Add(item, ItemGroupKeyFactory.Create(item), ItemGroupKeyFactory.IsPerishable(item));
+        entries.Add((item, ItemGroupKeyFactory.Create(item), ItemGroupKeyFactory.IsPerishable(item)));
       }
+
+      _catalog.RebuildPreservingReservations(entries);
     }
 
     private void DropAllStoredItemsClamped(IntVec3 pos, Map map)

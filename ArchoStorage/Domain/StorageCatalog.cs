@@ -215,44 +215,7 @@ namespace ArchoStorage.Domain
 
       lock (_syncRoot)
       {
-        if (!_buckets.TryGetValue(key, out Bucket? bucket))
-        {
-          bucket = new Bucket(key, unitValue, stackLimit, isPerishable);
-          _buckets.Add(key, bucket);
-
-          if (!_keysByDef.TryGetValue(key.DefName, out HashSet<ItemGroupKey>? defKeys))
-          {
-            defKeys = new HashSet<ItemGroupKey>();
-            _keysByDef.Add(key.DefName, defKeys);
-          }
-
-          defKeys.Add(key);
-          if (isPerishable)
-          {
-            _perishableKeys.Add(key);
-          }
-        }
-
-        bool absorbed = false;
-        if (bucket.StackLimit > 1 && bucket.Items.Count > 0)
-        {
-          TItem tail = bucket.Items[^1];
-          int tailCount = _adapter.GetStackCount(tail);
-          if (tailCount <= VirtualMergeCap - count)
-          {
-            absorbed = _adapter.TryMergeUnlimited(tail, item);
-          }
-        }
-
-        if (!absorbed)
-        {
-          bucket.Items.Add(item);
-        }
-
-        bucket.TotalCount += count;
-        _totalItemCount += count;
-        _totalMarketValue += unitValue * count;
-        return absorbed;
+        return AddUnlocked(item, key, isPerishable, count, unitValue, stackLimit);
       }
     }
 
@@ -339,6 +302,118 @@ namespace ArchoStorage.Domain
         }
 
         return released;
+      }
+    }
+
+    /// <summary>
+    /// Returns the quantity currently reserved by <paramref name="jobId"/> for <paramref name="key"/>.
+    /// </summary>
+    public long GetReservedQuantity(int jobId, ItemGroupKey key)
+    {
+      lock (_syncRoot)
+      {
+        return _reservations.TryGetValue(new ReservationKey(jobId, key), out VirtualReservation reservation)
+          ? reservation.Quantity
+          : 0L;
+      }
+    }
+
+    /// <summary>
+    /// Returns true if <paramref name="pawnId"/> holds an active virtual reservation for
+    /// <paramref name="key"/> (optionally filtered to <paramref name="jobId"/>).
+    /// </summary>
+    public bool HasReservation(string pawnId, ItemGroupKey key, int? jobId = null)
+    {
+      if (string.IsNullOrEmpty(pawnId))
+      {
+        return false;
+      }
+
+      lock (_syncRoot)
+      {
+        if (jobId.HasValue)
+        {
+          return _reservations.TryGetValue(new ReservationKey(jobId.Value, key), out VirtualReservation reservation)
+            && string.Equals(reservation.PawnId, pawnId, StringComparison.Ordinal);
+        }
+
+        foreach (VirtualReservation reservation in _reservations.Values)
+        {
+          if (reservation.Key.Equals(key)
+            && string.Equals(reservation.PawnId, pawnId, StringComparison.Ordinal))
+          {
+            return true;
+          }
+        }
+
+        return false;
+      }
+    }
+
+    /// <summary>
+    /// Rebuilds all item buckets from <paramref name="items"/> while preserving valid
+    /// active virtual reservations (clamping or removing any whose backing items shrank or vanished).
+    /// </summary>
+    public void RebuildPreservingReservations(IEnumerable<(TItem Item, ItemGroupKey Key, bool IsPerishable)> items)
+    {
+      if (items is null)
+      {
+        throw new ArgumentNullException(nameof(items));
+      }
+
+      lock (_syncRoot)
+      {
+        _buckets.Clear();
+        _keysByDef.Clear();
+        _perishableKeys.Clear();
+        _totalItemCount = 0;
+        _totalMarketValue = 0d;
+
+        foreach ((TItem item, ItemGroupKey key, bool isPerishable) in items)
+        {
+          if (item is null)
+          {
+            continue;
+          }
+
+          int count = _adapter.GetStackCount(item);
+          if (count <= 0)
+          {
+            continue;
+          }
+
+          double unitValue = _adapter.GetUnitMarketValue(item);
+          int stackLimit = _adapter.GetStackLimit(item);
+          AddUnlocked(item, key, isPerishable, count, unitValue, stackLimit);
+        }
+
+        if (_reservations.Count == 0)
+        {
+          return;
+        }
+
+        var keys = new List<ReservationKey>(_reservations.Keys);
+        for (int i = 0; i < keys.Count; i++)
+        {
+          ReservationKey resKey = keys[i];
+          VirtualReservation reservation = _reservations[resKey];
+          if (!_buckets.TryGetValue(resKey.ItemKey, out Bucket? bucket) || bucket.AvailableCount <= 0)
+          {
+            RemoveReservationInternal(resKey);
+            continue;
+          }
+
+          if (reservation.Quantity > bucket.AvailableCount)
+          {
+            long clamped = bucket.AvailableCount;
+            _reservations[resKey] = new VirtualReservation(resKey.JobId, reservation.PawnId, resKey.ItemKey, clamped);
+            bucket.ReservedCount += clamped;
+          }
+          else
+          {
+            bucket.ReservedCount += reservation.Quantity;
+          }
+        }
       }
     }
 
@@ -714,6 +789,67 @@ namespace ArchoStorage.Domain
         _reservationKeysByJob.Clear();
         _totalItemCount = 0;
         _totalMarketValue = 0d;
+      }
+    }
+
+    private bool AddUnlocked(
+      TItem item,
+      ItemGroupKey key,
+      bool isPerishable,
+      int count,
+      double unitValue,
+      int stackLimit)
+    {
+      if (!_buckets.TryGetValue(key, out Bucket? bucket))
+      {
+        bucket = new Bucket(key, unitValue, stackLimit, isPerishable);
+        _buckets.Add(key, bucket);
+
+        if (!_keysByDef.TryGetValue(key.DefName, out HashSet<ItemGroupKey>? defKeys))
+        {
+          defKeys = new HashSet<ItemGroupKey>();
+          _keysByDef.Add(key.DefName, defKeys);
+        }
+
+        defKeys.Add(key);
+        if (isPerishable)
+        {
+          _perishableKeys.Add(key);
+        }
+      }
+
+      bool absorbed = false;
+      if (bucket.StackLimit > 1 && bucket.Items.Count > 0)
+      {
+        TItem tail = bucket.Items[^1];
+        int tailCount = _adapter.GetStackCount(tail);
+        if (tailCount <= VirtualMergeCap - count)
+        {
+          absorbed = _adapter.TryMergeUnlimited(tail, item);
+        }
+      }
+
+      if (!absorbed)
+      {
+        bucket.Items.Add(item);
+      }
+
+      bucket.TotalCount += count;
+      _totalItemCount += count;
+      _totalMarketValue += unitValue * count;
+      return absorbed;
+    }
+
+    private void RemoveReservationInternal(ReservationKey resKey)
+    {
+      _reservations.Remove(resKey);
+      if (_reservationKeysByJob.TryGetValue(resKey.JobId, out HashSet<ItemGroupKey>? jobKeys))
+      {
+        jobKeys.Remove(resKey.ItemKey);
+        if (jobKeys.Count == 0)
+        {
+          _reservationKeysByJob.Remove(resKey.JobId);
+        }
       }
     }
 

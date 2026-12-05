@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using ArchoStorage.Core;
 using ArchoStorage.Domain;
 using HarmonyLib;
@@ -19,6 +21,9 @@ namespace ArchoStorage.Patches
   {
     [ThreadStatic]
     private static bool _inClosestSearch;
+
+    private static readonly FieldInfo? JobDriverGlobalFailConditionsField =
+      AccessTools.Field(typeof(JobDriver), "globalFailConditions");
 
     /// <summary>
     /// Ensures <see cref="Building_Storage.SpaceRemainingFor"/> returns unlimited
@@ -100,7 +105,12 @@ namespace ArchoStorage.Patches
         }
 
         long needed = stackCount > 0 ? stackCount : 1;
-        long available = GetAvailableCountForThing(storage, target.Thing);
+        ItemGroupKey key = ItemGroupKeyFactory.Create(target.Thing);
+        long available = GetAvailableCountForKey(storage, key);
+        if (available < needed && claimant.jobs?.curDriver != null && claimant.CurJob != null)
+        {
+          available += storage.Catalog.GetReservedQuantity(claimant.CurJob.loadID, key);
+        }
 
         __result = available >= needed;
         return false;
@@ -228,6 +238,74 @@ namespace ArchoStorage.Patches
     }
 
     /// <summary>
+    /// Reports virtual reservations held inside <see cref="Building_ArchoStorage"/>
+    /// when vanilla queries <see cref="ReservationManager.ReservedBy"/>.
+    /// </summary>
+    [HarmonyPatch(
+      typeof(ReservationManager),
+      nameof(ReservationManager.ReservedBy),
+      typeof(LocalTargetInfo),
+      typeof(Pawn),
+      typeof(Job))]
+    [HarmonyPrefix]
+    public static bool ReservedBy_Prefix(
+      LocalTargetInfo target,
+      Pawn claimant,
+      Job? job,
+      ref bool __result)
+    {
+      if (target.HasThing && target.Thing.ParentHolder is Building_ArchoStorage storage)
+      {
+        if (!storage.Spawned || claimant == null || target.Thing.Destroyed)
+        {
+          __result = false;
+          return false;
+        }
+
+        ItemGroupKey key = ItemGroupKeyFactory.Create(target.Thing);
+        string pawnId = claimant.ThingID ?? claimant.GetUniqueLoadID();
+        __result = storage.Catalog.HasReservation(pawnId, key, job?.loadID);
+        return false;
+      }
+
+      return true;
+    }
+
+    /// <summary>
+    /// Allows immediate-reachability checks (<see cref="ReachabilityImmediate.CanReachImmediate"/>
+    /// and <c>FailOnCannotTouch</c>) on an unspawned stored item to succeed when the pawn
+    /// can immediately reach its owning <see cref="Building_ArchoStorage"/>.
+    /// </summary>
+    [HarmonyPatch(
+      typeof(ReachabilityImmediate),
+      nameof(ReachabilityImmediate.CanReachImmediate),
+      typeof(IntVec3),
+      typeof(LocalTargetInfo),
+      typeof(Map),
+      typeof(PathEndMode),
+      typeof(Pawn))]
+    [HarmonyPostfix]
+    public static void CanReachImmediate_Postfix(
+      IntVec3 start,
+      LocalTargetInfo target,
+      Map map,
+      PathEndMode peMode,
+      Pawn pawn,
+      ref bool __result)
+    {
+      if (!__result
+        && target.HasThing
+        && map != null
+        && target.Thing.ParentHolder is Building_ArchoStorage storage
+        && storage.Spawned
+        && !storage.Destroyed
+        && storage.Map == map)
+      {
+        __result = ReachabilityImmediate.CanReachImmediate(start, storage, map, peMode, pawn);
+      }
+    }
+
+    /// <summary>
     /// Redirects <see cref="Toils_Goto.GotoThing"/> targeting an unspawned item inside
     /// <see cref="Building_ArchoStorage"/> to walk to the spawned parent storage building.
     /// </summary>
@@ -245,6 +323,134 @@ namespace ArchoStorage.Patches
     [HarmonyPatch(typeof(Toils_Haul), nameof(Toils_Haul.StartCarryThing))]
     [HarmonyPostfix]
     public static void StartCarryThing_Postfix(TargetIndex haulableInd, ref Toil __result)
+    {
+      WrapPickupToil(
+        ref __result,
+        haulableInd,
+        static (actor, curJob, targetThing) =>
+        {
+          int maxCarry = actor.carryTracker?.AvailableStackSpace(targetThing.def) ?? targetThing.def.stackLimit;
+          if (maxCarry <= 0)
+          {
+            return 0;
+          }
+
+          int requested = curJob.count > 0
+            ? Math.Min(curJob.count, Math.Min(maxCarry, targetThing.def.stackLimit))
+            : Math.Min(maxCarry, targetThing.def.stackLimit);
+          return Math.Max(1, requested);
+        },
+        failIfNoCapacity: true);
+    }
+
+    /// <summary>
+    /// Extracts the reserved ingestible (meal, drug, etc.) on demand when a pawn
+    /// reaches <see cref="Building_ArchoStorage"/> to pick it up via <see cref="Toils_Ingest.PickupIngestible"/>.
+    /// </summary>
+    [HarmonyPatch(typeof(Toils_Ingest), nameof(Toils_Ingest.PickupIngestible), typeof(TargetIndex), typeof(Pawn))]
+    [HarmonyPostfix]
+    public static void PickupIngestible_Postfix(TargetIndex ind, ref Toil __result)
+    {
+      WrapPickupToil(
+        ref __result,
+        ind,
+        static (actor, curJob, targetThing) =>
+        {
+          if (curJob.count <= 0)
+          {
+            return -1;
+          }
+
+          int maxCarry = actor.carryTracker?.AvailableStackSpace(targetThing.def) ?? targetThing.def.stackLimit;
+          if (maxCarry <= 0)
+          {
+            return 0;
+          }
+
+          return Math.Max(1, Math.Min(curJob.count, Math.Min(maxCarry, targetThing.def.stackLimit)));
+        },
+        failIfNoCapacity: true);
+    }
+
+    /// <summary>
+    /// Extracts reserved medicine on demand when a pawn reaches <see cref="Building_ArchoStorage"/>
+    /// to pick it up via <see cref="Toils_Tend.PickupMedicine"/>.
+    /// </summary>
+    [HarmonyPatch(typeof(Toils_Tend), nameof(Toils_Tend.PickupMedicine), typeof(TargetIndex), typeof(Pawn))]
+    [HarmonyPostfix]
+    public static void PickupMedicine_Postfix(TargetIndex ind, ref Toil __result)
+    {
+      WrapPickupToil(
+        ref __result,
+        ind,
+        static (actor, curJob, targetThing) =>
+        {
+          int maxCarry = actor.carryTracker?.AvailableStackSpace(targetThing.def) ?? targetThing.def.stackLimit;
+          if (maxCarry <= 0)
+          {
+            return 0;
+          }
+
+          int requested = curJob.count > 0
+            ? Math.Min(curJob.count, Math.Min(maxCarry, targetThing.def.stackLimit))
+            : Math.Min(maxCarry, targetThing.def.stackLimit);
+          return Math.Max(1, requested);
+        },
+        failIfNoCapacity: true);
+    }
+
+    /// <summary>
+    /// Extracts reserved items on demand when a pawn reaches <see cref="Building_ArchoStorage"/>
+    /// to place them into inventory via <see cref="Toils_Haul.TakeToInventory(TargetIndex, int)"/>.
+    /// </summary>
+    [HarmonyPatch(typeof(Toils_Haul), nameof(Toils_Haul.TakeToInventory), typeof(TargetIndex), typeof(int))]
+    [HarmonyPostfix]
+    public static void TakeToInventoryInt_Postfix(TargetIndex ind, int count, ref Toil __result)
+    {
+      WrapPickupToil(
+        ref __result,
+        ind,
+        (actor, curJob, targetThing) =>
+        {
+          if (count <= 0)
+          {
+            return -1;
+          }
+
+          return Math.Max(1, Math.Min(count, targetThing.def.stackLimit));
+        },
+        failIfNoCapacity: false);
+    }
+
+    /// <summary>
+    /// Extracts reserved items on demand when a pawn reaches <see cref="Building_ArchoStorage"/>
+    /// to place them into inventory via <see cref="Toils_Haul.TakeToInventory(TargetIndex, Func{int})"/>.
+    /// </summary>
+    [HarmonyPatch(typeof(Toils_Haul), nameof(Toils_Haul.TakeToInventory), typeof(TargetIndex), typeof(Func<int>))]
+    [HarmonyPostfix]
+    public static void TakeToInventoryFunc_Postfix(TargetIndex ind, Func<int> countGetter, ref Toil __result)
+    {
+      WrapPickupToil(
+        ref __result,
+        ind,
+        (actor, curJob, targetThing) =>
+        {
+          int count = countGetter?.Invoke() ?? 0;
+          if (count <= 0)
+          {
+            return -1;
+          }
+
+          return Math.Max(1, Math.Min(count, targetThing.def.stackLimit));
+        },
+        failIfNoCapacity: false);
+    }
+
+    private static void WrapPickupToil(
+      ref Toil __result,
+      TargetIndex targetInd,
+      Func<Pawn, Job, Thing, int> countResolver,
+      bool failIfNoCapacity)
     {
       if (__result == null)
       {
@@ -264,7 +470,7 @@ namespace ArchoStorage.Patches
 
         if (actor != null && curJob != null)
         {
-          Thing? targetThing = curJob.GetTarget(haulableInd).Thing;
+          Thing? targetThing = curJob.GetTarget(targetInd).Thing;
           if (targetThing != null
             && !targetThing.Destroyed
             && !targetThing.Spawned
@@ -272,32 +478,30 @@ namespace ArchoStorage.Patches
             && storage.Spawned
             && storage.Map != null)
           {
-            int maxCarry = actor.carryTracker?.AvailableStackSpace(targetThing.def) ?? targetThing.def.stackLimit;
-            if (maxCarry <= 0)
+            int requested = countResolver(actor, curJob, targetThing);
+            if (requested == 0 && failIfNoCapacity)
             {
               storage.Catalog.ReleaseReservation(curJob.loadID);
               actor.jobs?.EndCurrentJob(JobCondition.Incompletable, startNewJob: false);
               return;
             }
 
-            int requested = curJob.count > 0
-              ? Math.Min(curJob.count, Math.Min(maxCarry, targetThing.def.stackLimit))
-              : Math.Min(maxCarry, targetThing.def.stackLimit);
-            requested = Math.Max(1, requested);
-
-            extracted = storage.ExtractForPawnJob(targetThing, requested, curJob.loadID);
-            if (extracted == null)
+            if (requested > 0)
             {
-              actor.jobs?.EndCurrentJob(JobCondition.Incompletable, startNewJob: false);
-              return;
-            }
+              extracted = storage.ExtractForPawnJob(targetThing, requested, curJob.loadID);
+              if (extracted == null)
+              {
+                actor.jobs?.EndCurrentJob(JobCondition.Incompletable, startNewJob: false);
+                return;
+              }
 
-            extractedFrom = storage;
-            // Suppress auto-ingest while the extracted stack is momentarily spawned
-            // on the storage tile so vanilla StartCarryThing can pick it up.
-            suppressScope = Building_ArchoStorage.SuppressAutoIngest(extracted);
-            GenSpawn.Spawn(extracted, storage.Position, storage.Map, WipeMode.Vanish);
-            curJob.SetTarget(haulableInd, extracted);
+              extractedFrom = storage;
+              // Suppress auto-ingest while the extracted stack is momentarily spawned
+              // on the storage tile so vanilla pickup toils can pick it up.
+              suppressScope = Building_ArchoStorage.SuppressAutoIngest(extracted);
+              GenSpawn.Spawn(extracted, storage.Position, storage.Map, WipeMode.Vanish);
+              curJob.SetTarget(targetInd, extracted);
+            }
           }
         }
 
@@ -313,7 +517,8 @@ namespace ArchoStorage.Patches
             && !extractedFrom.Destroyed
             && !extracted.Destroyed
             && extracted.Spawned
-            && extracted.ParentHolder is not Pawn_CarryTracker)
+            && extracted.ParentHolder is not Pawn_CarryTracker
+            && extracted.ParentHolder is not Pawn_InventoryTracker)
           {
             extractedFrom.IngestThing(extracted);
           }
@@ -507,6 +712,11 @@ namespace ArchoStorage.Patches
     private static long GetAvailableCountForThing(Building_ArchoStorage storage, Thing thing)
     {
       ItemGroupKey key = ItemGroupKeyFactory.Create(thing);
+      return GetAvailableCountForKey(storage, key);
+    }
+
+    private static long GetAvailableCountForKey(Building_ArchoStorage storage, ItemGroupKey key)
+    {
       IReadOnlyList<StorageBucketSnapshot<Thing>> snaps = storage.Catalog.GetSnapshotsByDef(key.DefName);
       for (int i = 0; i < snaps.Count; i++)
       {
@@ -517,6 +727,122 @@ namespace ArchoStorage.Patches
       }
 
       return 0;
+    }
+
+    internal static IEnumerable<MethodBase> GetFailConditionTargets(string methodName)
+    {
+      var targets = new List<MethodBase>();
+      var seenPointers = new HashSet<IntPtr>();
+      MethodInfo[] methods = typeof(ToilFailConditions).GetMethods(BindingFlags.Public | BindingFlags.Static);
+      Type[] genericArgsToTest = new[] { typeof(Toil), typeof(JobDriver) };
+
+      for (int i = 0; i < methods.Length; i++)
+      {
+        MethodInfo m = methods[i];
+        if (!string.Equals(m.Name, methodName, StringComparison.Ordinal))
+        {
+          continue;
+        }
+
+        ParameterInfo[] parameters = m.GetParameters();
+        if (parameters.Length != 2 || parameters[1].ParameterType != typeof(TargetIndex))
+        {
+          continue;
+        }
+
+        if (!m.IsGenericMethodDefinition)
+        {
+          targets.Add(m);
+          continue;
+        }
+
+        for (int g = 0; g < genericArgsToTest.Length; g++)
+        {
+          MethodInfo closed = m.MakeGenericMethod(genericArgsToTest[g]);
+          RuntimeHelpers.PrepareMethod(closed.MethodHandle);
+          IntPtr ptr = closed.MethodHandle.GetFunctionPointer();
+          if (seenPointers.Add(ptr))
+          {
+            targets.Add(closed);
+          }
+        }
+      }
+
+      return targets;
+    }
+
+    internal static void WrapLastEndCondition(object? targetObj, TargetIndex ind, bool checkForbidden)
+    {
+      if (targetObj is Toil toil)
+      {
+        List<Func<JobCondition>>? list = toil.endConditions;
+        if (list == null || list.Count == 0)
+        {
+          return;
+        }
+
+        int lastIdx = list.Count - 1;
+        Func<JobCondition> originalCond = list[lastIdx];
+        list[lastIdx] = () =>
+        {
+          JobCondition res = originalCond();
+          if (res == JobCondition.Incompletable && IsValidStoredTarget(toil.actor, ind, checkForbidden))
+          {
+            return JobCondition.Ongoing;
+          }
+
+          return res;
+        };
+      }
+      else if (targetObj is JobDriver driver && JobDriverGlobalFailConditionsField != null)
+      {
+        if (JobDriverGlobalFailConditionsField.GetValue(driver) is not List<Func<JobCondition>> list || list.Count == 0)
+        {
+          return;
+        }
+
+        int lastIdx = list.Count - 1;
+        Func<JobCondition> originalCond = list[lastIdx];
+        list[lastIdx] = () =>
+        {
+          JobCondition res = originalCond();
+          if (res == JobCondition.Incompletable && IsValidStoredTarget(driver.pawn, ind, checkForbidden))
+          {
+            return JobCondition.Ongoing;
+          }
+
+          return res;
+        };
+      }
+    }
+
+    private static bool IsValidStoredTarget(Pawn? actor, TargetIndex ind, bool checkForbidden)
+    {
+      if (actor?.CurJob == null)
+      {
+        return false;
+      }
+
+      Thing? thing = actor.CurJob.GetTarget(ind).Thing;
+      if (thing == null || thing.Destroyed || thing.Spawned)
+      {
+        return false;
+      }
+
+      if (thing.ParentHolder is not Building_ArchoStorage storage
+        || !storage.Spawned
+        || storage.Destroyed
+        || storage.Map != actor.Map)
+      {
+        return false;
+      }
+
+      if (checkForbidden && thing.IsForbidden(actor))
+      {
+        return false;
+      }
+
+      return true;
     }
 
     private static long ResolveReserveQuantity(Job job, Thing targetThing, int stackCount)
@@ -555,5 +881,37 @@ namespace ArchoStorage.Patches
 
       return null;
     }
+  }
+
+  /// <summary>
+  /// Prevents <see cref="ToilFailConditions.FailOnDespawnedOrNull{T}"/> from aborting jobs
+  /// whose target is validly stored inside a spawned <see cref="Building_ArchoStorage"/>.
+  /// </summary>
+  [HarmonyPatch]
+  internal static class FailOnDespawnedOrNullPatch
+  {
+    [HarmonyTargetMethods]
+    public static IEnumerable<MethodBase> TargetMethods()
+      => StorageHaulAndSearchPatches.GetFailConditionTargets(nameof(ToilFailConditions.FailOnDespawnedOrNull));
+
+    [HarmonyPostfix]
+    public static void Postfix(object __0, TargetIndex __1)
+      => StorageHaulAndSearchPatches.WrapLastEndCondition(__0, __1, checkForbidden: false);
+  }
+
+  /// <summary>
+  /// Prevents <see cref="ToilFailConditions.FailOnDespawnedNullOrForbidden{T}"/> from aborting jobs
+  /// whose target is validly stored and unforbidden inside a spawned <see cref="Building_ArchoStorage"/>.
+  /// </summary>
+  [HarmonyPatch]
+  internal static class FailOnDespawnedNullOrForbiddenPatch
+  {
+    [HarmonyTargetMethods]
+    public static IEnumerable<MethodBase> TargetMethods()
+      => StorageHaulAndSearchPatches.GetFailConditionTargets(nameof(ToilFailConditions.FailOnDespawnedNullOrForbidden));
+
+    [HarmonyPostfix]
+    public static void Postfix(object __0, TargetIndex __1)
+      => StorageHaulAndSearchPatches.WrapLastEndCondition(__0, __1, checkForbidden: true);
   }
 }
