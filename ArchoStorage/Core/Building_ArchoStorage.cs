@@ -343,6 +343,93 @@ namespace ArchoStorage.Core
     }
 
     /// <summary>
+    /// Extracts up to <paramref name="requestedQuantity"/> units for trade or orbital
+    /// launch consumption in stack-limit-compliant chunks, updating the catalog in O(1)
+    /// without a full container rebuild.
+    /// </summary>
+    internal IReadOnlyList<Thing> ExtractStacksForTrade(Thing sourceThing, int requestedQuantity)
+    {
+      if (sourceThing == null || requestedQuantity <= 0)
+      {
+        return Array.Empty<Thing>();
+      }
+
+      ItemGroupKey key = ItemGroupKeyFactory.Create(sourceThing);
+      IReadOnlyList<Thing> extracted;
+      _reconcilingInternalContainer = true;
+      try
+      {
+        extracted = _catalog.ExtractForTrade(sourceThing, key, requestedQuantity);
+        for (int i = 0; i < extracted.Count; i++)
+        {
+          Thing item = extracted[i];
+          if (item.holdingOwner == _innerContainer)
+          {
+            _innerContainer.Remove(item);
+          }
+        }
+      }
+      finally
+      {
+        _reconcilingInternalContainer = false;
+      }
+
+      UpdatePowerOutput();
+      TryForceWealthRecount(Map);
+      Map?.resourceCounter?.UpdateResourceCounts();
+      return extracted;
+    }
+
+    /// <summary>
+    /// Collects stored item instances matching <paramref name="bucketPredicate"/>
+    /// across all buckets (emitting all instances for non-stackables, not just 1 representative).
+    /// </summary>
+    internal void CollectItems(
+      Func<Thing, bool>? bucketPredicate,
+      bool excludePlayerForbidden,
+      bool respectReservations,
+      List<Thing> output)
+    {
+      if (output == null)
+      {
+        return;
+      }
+
+      IReadOnlyList<StorageBucketItems<Thing>> buckets = _catalog.GetBucketsWithItems(respectReservations);
+      for (int i = 0; i < buckets.Count; i++)
+      {
+        StorageBucketItems<Thing> bucket = buckets[i];
+        Thing rep = bucket.Representative;
+        if (rep == null || rep.Destroyed)
+        {
+          continue;
+        }
+
+        if (bucketPredicate != null && !bucketPredicate(rep))
+        {
+          continue;
+        }
+
+        IReadOnlyList<Thing> items = bucket.Items;
+        for (int j = 0; j < items.Count; j++)
+        {
+          Thing item = items[j];
+          if (item == null || item.Destroyed)
+          {
+            continue;
+          }
+
+          if (excludePlayerForbidden && item.IsForbidden(Faction.OfPlayer))
+          {
+            continue;
+          }
+
+          output.Add(item);
+        }
+      }
+    }
+
+    /// <summary>
     /// Extracts up to <paramref name="count"/> units of a specific stored <paramref name="sourceThing"/>
     /// for a pawn job (releasing any associated <see cref="VirtualReservation"/>).
     /// </summary>

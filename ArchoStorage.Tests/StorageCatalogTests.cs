@@ -204,5 +204,89 @@ namespace ArchoStorage.Tests
       Assert.AreEqual(0L, catalog.GetReservedQuantity(103, mealKey));
       Assert.IsFalse(catalog.HasReservation("Pawn_3", mealKey));
     }
+
+    [TestMethod]
+    public void GetBucketsWithItems_EmitsAllNonStackablesAndPreservesReservedHead()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var key = new ItemGroupKey("Apparel_Robe", "Cloth", quality: 2, hitPoints: 100);
+      var robes = new List<FakeItem>();
+      for (int i = 0; i < 10; i++)
+      {
+        var item = new FakeItem("Apparel_Robe", 1, 1, 40.0);
+        robes.Add(item);
+        catalog.Add(item, key, isPerishable: false);
+      }
+
+      IReadOnlyList<StorageBucketItems<FakeItem>> allBuckets = catalog.GetBucketsWithItems(respectReservations: true);
+      Assert.HasCount(1, allBuckets);
+      Assert.HasCount(10, allBuckets[0].Items);
+
+      Assert.IsTrue(catalog.TryReserve(201, "Pawn_1", key, 3));
+      IReadOnlyList<StorageBucketItems<FakeItem>> filteredBuckets = catalog.GetBucketsWithItems(respectReservations: true);
+      Assert.HasCount(1, filteredBuckets);
+      Assert.HasCount(7, filteredBuckets[0].Items);
+      // Front 3 items remain untouched for reserved jobs.
+      CollectionAssert.DoesNotContain((System.Collections.ICollection)filteredBuckets[0].Items, robes[0]);
+      CollectionAssert.DoesNotContain((System.Collections.ICollection)filteredBuckets[0].Items, robes[1]);
+      CollectionAssert.DoesNotContain((System.Collections.ICollection)filteredBuckets[0].Items, robes[2]);
+
+      IReadOnlyList<StorageBucketItems<FakeItem>> unfiltered = catalog.GetBucketsWithItems(respectReservations: false);
+      Assert.HasCount(10, unfiltered[0].Items);
+    }
+
+    [TestMethod]
+    public void ExtractForTrade_SplitsMergedStacksAndClampsExcessReservations()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var key = new ItemGroupKey("Silver");
+      var stack = new FakeItem("Silver", 500, 75, 1.0);
+      catalog.Add(stack, key, isPerishable: false);
+
+      Assert.IsTrue(catalog.TryReserve(301, "Pawn_1", key, 300));
+      IReadOnlyList<FakeItem> extracted = catalog.ExtractForTrade(stack, key, 350);
+
+      Assert.HasCount(5, extracted);
+      Assert.AreEqual(75, extracted[0].StackCount);
+      Assert.AreEqual(75, extracted[1].StackCount);
+      Assert.AreEqual(75, extracted[2].StackCount);
+      Assert.AreEqual(75, extracted[3].StackCount);
+      Assert.AreEqual(50, extracted[4].StackCount);
+
+      Assert.AreEqual(150L, catalog.TotalItemCount);
+      Assert.AreEqual(150L, catalog.GetReservedQuantity(301, key));
+      Assert.AreEqual(0L, catalog.GetAvailableCountByDef("Silver"));
+
+      // Full remaining extraction cleans up bucket and reservations cleanly.
+      IReadOnlyList<FakeItem> rest = catalog.ExtractForTrade(stack, key, 150);
+      Assert.HasCount(2, rest);
+      Assert.AreEqual(75, rest[0].StackCount);
+      Assert.AreEqual(75, rest[1].StackCount);
+      Assert.AreEqual(0L, catalog.TotalItemCount);
+      Assert.AreEqual(0L, catalog.TotalMarketValue, 0.001);
+      Assert.AreEqual(0, catalog.DistinctGroupCount);
+      Assert.AreEqual(0L, catalog.GetReservedQuantity(301, key));
+    }
+
+    [TestMethod]
+    public void ExtractForTrade_ExtractsExactNonStackableInstance()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var key = new ItemGroupKey("Gun_AssaultRifle", quality: 3, hitPoints: 100);
+      var items = new List<FakeItem>();
+      for (int i = 0; i < 50; i++)
+      {
+        var rifle = new FakeItem("Gun_AssaultRifle", 1, 1, 250.0);
+        items.Add(rifle);
+        catalog.Add(rifle, key, isPerishable: false);
+      }
+
+      FakeItem target = items[25];
+      IReadOnlyList<FakeItem> extracted = catalog.ExtractForTrade(target, key, 1);
+      Assert.HasCount(1, extracted);
+      Assert.AreSame(target, extracted[0]);
+      Assert.AreEqual(49L, catalog.TotalItemCount);
+      Assert.AreEqual(49 * 250.0, catalog.TotalMarketValue, 0.001);
+    }
   }
 }

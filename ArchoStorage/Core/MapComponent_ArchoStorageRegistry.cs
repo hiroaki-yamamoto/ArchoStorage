@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using ArchoStorage.Domain;
 using RimWorld;
 using Verse;
 
@@ -11,6 +13,8 @@ namespace ArchoStorage.Core
   /// </summary>
   public sealed class MapComponent_ArchoStorageRegistry : MapComponent
   {
+    private static readonly ConditionalWeakTable<ListerThings, Map> ListerToMap = new();
+
     private readonly object _syncRoot = new();
     private readonly HashSet<Building_ArchoStorage> _buildings = new();
 
@@ -19,6 +23,58 @@ namespace ArchoStorage.Core
     /// </summary>
     public MapComponent_ArchoStorageRegistry(Map map) : base(map)
     {
+      if (map?.listerThings != null)
+      {
+        ListerToMap.AddOrUpdate(map.listerThings, map);
+      }
+    }
+
+    /// <summary>
+    /// Resolves the owning <see cref="Map"/> for <paramref name="lister"/> in O(1) amortized.
+    /// </summary>
+    public static Map? ResolveMapForLister(ListerThings? lister)
+    {
+      if (lister == null)
+      {
+        return null;
+      }
+
+      if (ListerToMap.TryGetValue(lister, out Map? cached))
+      {
+        return cached;
+      }
+
+      List<Map>? maps = Find.Maps;
+      if (maps != null)
+      {
+        for (int i = 0; i < maps.Count; i++)
+        {
+          Map m = maps[i];
+          if (m?.listerThings == lister)
+          {
+            ListerToMap.AddOrUpdate(lister, m);
+            return m;
+          }
+        }
+      }
+
+      return null;
+    }
+
+    /// <summary>
+    /// Appends <paramref name="extras"/> after <paramref name="original"/> lazily.
+    /// </summary>
+    internal static IEnumerable<Thing> AppendExtras(IEnumerable<Thing> original, List<Thing> extras)
+    {
+      foreach (Thing t in original)
+      {
+        yield return t;
+      }
+
+      for (int i = 0; i < extras.Count; i++)
+      {
+        yield return extras[i];
+      }
     }
 
     /// <summary>
@@ -148,6 +204,75 @@ namespace ArchoStorage.Core
           countedAmounts.TryGetValue(def, out int existing);
           long combined = existing + stored;
           countedAmounts[def] = combined > int.MaxValue ? int.MaxValue : (int)combined;
+        }
+      }
+    }
+
+    /// <summary>
+    /// Returns the total unreserved count of <paramref name="def"/> across all
+    /// spawned player-accessible ArchoStorage cores on this map.
+    /// </summary>
+    public long GetAvailableCountByDef(ThingDef def)
+    {
+      if (def == null)
+      {
+        return 0;
+      }
+
+      long total = 0;
+      List<Building_ArchoStorage> buildings = GetSpawnedBuildings();
+      for (int i = 0; i < buildings.Count; i++)
+      {
+        Building_ArchoStorage b = buildings[i];
+        if (b.Faction == null || b.Faction == Faction.OfPlayer)
+        {
+          total += b.Catalog.GetAvailableCountByDef(def.defName);
+        }
+      }
+
+      return total;
+    }
+
+    /// <summary>
+    /// Appends stored items matching optional <paramref name="groupFilter"/> and
+    /// <paramref name="validator"/> across all spawned ArchoStorage cores on this map.
+    /// </summary>
+    public void CollectMatchingItems(
+      ThingRequestGroup? groupFilter,
+      Predicate<Thing>? validator,
+      List<Thing> output)
+    {
+      if (output == null)
+      {
+        return;
+      }
+
+      ThingRequest? req = groupFilter.HasValue && groupFilter.Value != ThingRequestGroup.Everything
+        ? ThingRequest.ForGroup(groupFilter.Value)
+        : null;
+
+      List<Building_ArchoStorage> buildings = GetSpawnedBuildings();
+      for (int i = 0; i < buildings.Count; i++)
+      {
+        Building_ArchoStorage b = buildings[i];
+        IReadOnlyList<StorageBucketItems<Thing>> buckets = b.Catalog.GetBucketsWithItems(respectReservations: false);
+        for (int j = 0; j < buckets.Count; j++)
+        {
+          StorageBucketItems<Thing> bucket = buckets[j];
+          if (req.HasValue && !req.Value.Accepts(bucket.Representative))
+          {
+            continue;
+          }
+
+          IReadOnlyList<Thing> items = bucket.Items;
+          for (int k = 0; k < items.Count; k++)
+          {
+            Thing item = items[k];
+            if (item != null && !item.Destroyed && (validator == null || validator(item)))
+            {
+              output.Add(item);
+            }
+          }
         }
       }
     }

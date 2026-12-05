@@ -306,6 +306,134 @@ namespace ArchoStorage.Patches
     }
 
     /// <summary>
+    /// Allows <see cref="Reachability.CanReach(IntVec3, LocalTargetInfo, PathEndMode, TraverseParms)"/>
+    /// checks (used by caravan packing, shuttle autoloading, and global reachable searches) to succeed
+    /// when targeting an unspawned item inside a reachable spawned <see cref="Building_ArchoStorage"/>.
+    /// </summary>
+    [HarmonyPatch(
+      typeof(Reachability),
+      nameof(Reachability.CanReach),
+      typeof(IntVec3),
+      typeof(LocalTargetInfo),
+      typeof(PathEndMode),
+      typeof(TraverseParms))]
+    [HarmonyPostfix]
+    public static void CanReach_Postfix(
+      Reachability __instance,
+      Map ___map,
+      IntVec3 start,
+      LocalTargetInfo dest,
+      PathEndMode peMode,
+      TraverseParms traverseParams,
+      ref bool __result)
+    {
+      if (!__result
+        && ___map != null
+        && dest.HasThing
+        && dest.Thing != null
+        && !dest.Thing.Destroyed
+        && !dest.Thing.Spawned
+        && dest.Thing.ParentHolder is Building_ArchoStorage storage
+        && storage.Spawned
+        && !storage.Destroyed
+        && storage.Map == ___map)
+      {
+        __result = __instance.CanReach(start, storage, peMode, traverseParams);
+      }
+    }
+
+    /// <summary>
+    /// Includes unreserved items stored inside spawned <see cref="Building_ArchoStorage"/> cores
+    /// when RimWorld evaluates <see cref="ItemAvailability.ThingsAvailableAnywhere"/>.
+    /// </summary>
+    [HarmonyPatch(typeof(ItemAvailability), nameof(ItemAvailability.ThingsAvailableAnywhere))]
+    [HarmonyPostfix]
+    public static void ThingsAvailableAnywhere_Postfix(
+      Map ___map,
+      ThingDef need,
+      int amount,
+      Pawn pawn,
+      ref bool __result)
+    {
+      if (__result || ___map == null || need == null || amount <= 0)
+      {
+        return;
+      }
+
+      if (pawn != null && pawn.Faction != null && pawn.Faction != Faction.OfPlayer)
+      {
+        return;
+      }
+
+      long stored = MapComponent_ArchoStorageRegistry.GetForMap(___map)?.GetAvailableCountByDef(need) ?? 0;
+      if (stored <= 0)
+      {
+        return;
+      }
+
+      if (stored >= amount)
+      {
+        __result = true;
+        return;
+      }
+
+      long mapTotal = stored;
+      List<Thing>? onMap = ___map.listerThings?.ThingsOfDef(need);
+      if (onMap != null)
+      {
+        for (int i = 0; i < onMap.Count; i++)
+        {
+          Thing t = onMap[i];
+          if (t != null && !t.Destroyed && !t.IsForbidden(Faction.OfPlayer))
+          {
+            mapTotal += t.stackCount;
+            if (mapTotal >= amount)
+            {
+              __result = true;
+              return;
+            }
+          }
+        }
+      }
+    }
+
+    /// <summary>
+    /// Exposes matching stored items when callers query <see cref="ListerThings.GetAllThings"/>
+    /// with <c>lookInHaulSources = true</c>.
+    /// </summary>
+    [HarmonyPatch(
+      typeof(ListerThings),
+      nameof(ListerThings.GetAllThings),
+      typeof(Predicate<Thing>),
+      typeof(bool))]
+    [HarmonyPostfix]
+    public static void ListerThings_GetAllThingsEnumerable_Postfix(
+      ListerThings __instance,
+      Predicate<Thing> validator,
+      bool lookInHaulSources,
+      ref IEnumerable<Thing> __result)
+    {
+      if (!lookInHaulSources || __result == null)
+      {
+        return;
+      }
+
+      Map? map = MapComponent_ArchoStorageRegistry.ResolveMapForLister(__instance);
+      MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.GetForMap(map);
+      if (registry == null)
+      {
+        return;
+      }
+
+      var extras = new List<Thing>();
+      registry.CollectMatchingItems(null, validator, extras);
+      if (extras.Count > 0)
+      {
+        __result = MapComponent_ArchoStorageRegistry.AppendExtras(__result, extras);
+      }
+    }
+
+    /// <summary>
     /// Redirects <see cref="Toils_Goto.GotoThing"/> targeting an unspawned item inside
     /// <see cref="Building_ArchoStorage"/> to walk to the spawned parent storage building.
     /// </summary>
@@ -913,5 +1041,70 @@ namespace ArchoStorage.Patches
     [HarmonyPostfix]
     public static void Postfix(object __0, TargetIndex __1)
       => StorageHaulAndSearchPatches.WrapLastEndCondition(__0, __1, checkForbidden: true);
+  }
+
+  /// <summary>
+  /// Appends matching stored items when callers populate a list via
+  /// <see cref="ListerThings.GetAllThings(ref List{Thing}, Predicate{Thing}, bool)"/>
+  /// with <c>lookInHaulSources = true</c>.
+  /// </summary>
+  [HarmonyPatch]
+  internal static class ListerThingsGetAllThingsListPatch
+  {
+    [HarmonyTargetMethod]
+    public static MethodBase? TargetMethod()
+      => AccessTools.Method(
+        typeof(ListerThings),
+        nameof(ListerThings.GetAllThings),
+        new[] { typeof(List<Thing>).MakeByRefType(), typeof(Predicate<Thing>), typeof(bool) });
+
+    [HarmonyPostfix]
+    public static void Postfix(
+      ListerThings __instance,
+      ref List<Thing> list,
+      Predicate<Thing> validator,
+      bool lookInHaulSources)
+    {
+      if (!lookInHaulSources || list == null)
+      {
+        return;
+      }
+
+      Map? map = MapComponent_ArchoStorageRegistry.ResolveMapForLister(__instance);
+      MapComponent_ArchoStorageRegistry.GetForMap(map)?.CollectMatchingItems(null, validator, list);
+    }
+  }
+
+  /// <summary>
+  /// Appends matching stored items when callers populate a list via
+  /// <see cref="ListerThings.GetAllThings(ref List{Thing}, ThingRequestGroup, Predicate{Thing}, bool)"/>
+  /// with <c>lookInHaulSources = true</c>.
+  /// </summary>
+  [HarmonyPatch]
+  internal static class ListerThingsGetAllThingsGroupListPatch
+  {
+    [HarmonyTargetMethod]
+    public static MethodBase? TargetMethod()
+      => AccessTools.Method(
+        typeof(ListerThings),
+        nameof(ListerThings.GetAllThings),
+        new[] { typeof(List<Thing>).MakeByRefType(), typeof(ThingRequestGroup), typeof(Predicate<Thing>), typeof(bool) });
+
+    [HarmonyPostfix]
+    public static void Postfix(
+      ListerThings __instance,
+      ref List<Thing> list,
+      ThingRequestGroup group,
+      Predicate<Thing> validator,
+      bool lookInHaulSources)
+    {
+      if (!lookInHaulSources || list == null)
+      {
+        return;
+      }
+
+      Map? map = MapComponent_ArchoStorageRegistry.ResolveMapForLister(__instance);
+      MapComponent_ArchoStorageRegistry.GetForMap(map)?.CollectMatchingItems(group, validator, list);
+    }
   }
 }
