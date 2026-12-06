@@ -142,7 +142,7 @@ ArchoStorage/ (mod root)
 | Check Contents | `UI/Commands/CheckContents` | Magnifying glass over an Archotech cube/container |
 | Wealth Count Switch | `UI/Commands/WealthCount` | Silver coin / wealth icon combined with storage core |
 | Refrigeration Switch | `UI/Commands/Refrigeration` | Snowflake / frost icon in vanilla command style |
-| Forbid Switch | Vanilla `TexCommand.ForbidOff` (with `Command_Toggle` ON/OFF indicator) | Standard RimWorld forbid hand/cross icon with toggle indicator |
+| Forbid Switch | Vanilla `TexCommand.ForbidOn` (with `Command_Toggle` ON/OFF indicator) | Standard RimWorld forbid hand/cross icon with toggle indicator |
 
 ## 2.3 Definition Files
 
@@ -305,7 +305,7 @@ In addition to vanilla `Building_Storage` gizmos (Storage filter settings, Copy/
    - Default: `ON` (`true`)
    - Action: Toggles `RefrigerationSwitchEnabled`, recalculates power demand, updates `IsRefrigerating`, building graphic, and `CompArchoGlower`.
 4. **Forbid Switch (`Command_ArchoToggle`, `ArchoSwitchKind.ForbidOnRetrieve`)**:
-   - Icon: Vanilla `TexCommand.ForbidOff` (with `Command_Toggle` checkbox state)
+   - Icon: Vanilla `TexCommand.ForbidOn` (with `Command_Toggle` checkbox state)
    - Default: `ON` (`true`)
    - Action: Toggles `ForbidOnRetrieveEnabled`.
 

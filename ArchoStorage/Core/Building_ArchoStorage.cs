@@ -694,7 +694,7 @@ namespace ArchoStorage.Core
       {
         defaultLabel = "ArchoStorage_ForbidOnRetrieve_Label".Translate(),
         defaultDesc = "ArchoStorage_ForbidOnRetrieve_Desc".Translate(),
-        icon = TexCommand.ForbidOff
+        icon = TexCommand.ForbidOn
       };
     }
 
