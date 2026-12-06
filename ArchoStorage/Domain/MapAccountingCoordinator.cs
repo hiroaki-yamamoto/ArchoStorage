@@ -90,6 +90,41 @@ namespace ArchoStorage.Domain
     }
 
     /// <summary>
+    /// Computes the adjusted colony item wealth from RimWorld's vanilla calculated total
+    /// (<paramref name="baseItemWealth"/>) by subtracting the stored market value of spawned
+    /// storage cores whose Count Wealth switch is disabled and adding the stored market value
+    /// of minified storage cores whose Count Wealth switch is enabled, clamped to
+    /// <c>[0, float.MaxValue]</c>.
+    /// </summary>
+    /// <param name="baseItemWealth">Item wealth computed by RimWorld's <c>WealthWatcher</c>.</param>
+    /// <param name="spawnedExcludedWealth">Sum of stored market values in spawned cores with Count Wealth disabled.</param>
+    /// <param name="minifiedIncludedWealth">Sum of stored market values in minified cores with Count Wealth enabled.</param>
+    /// <returns>Adjusted item wealth clamped to valid non-negative <see cref="float"/> bounds.</returns>
+    public static float AdjustItemWealth(
+      float baseItemWealth,
+      double spawnedExcludedWealth,
+      double minifiedIncludedWealth)
+    {
+      double baseWealth = double.IsNaN(baseItemWealth) || double.IsInfinity(baseItemWealth)
+        ? 0d
+        : baseItemWealth;
+      double excluded = spawnedExcludedWealth > 0d && !double.IsInfinity(spawnedExcludedWealth)
+        ? spawnedExcludedWealth
+        : 0d;
+      double included = minifiedIncludedWealth > 0d && !double.IsInfinity(minifiedIncludedWealth)
+        ? minifiedIncludedWealth
+        : 0d;
+
+      double adjusted = baseWealth - excluded + included;
+      if (adjusted <= 0d)
+      {
+        return 0f;
+      }
+
+      return adjusted >= float.MaxValue ? float.MaxValue : (float)adjusted;
+    }
+
+    /// <summary>
     /// Marks wealth and/or resource counts as needing a deferred batched update.
     /// </summary>
     public void RequestDeferred(bool wealth, bool resourceCounts)

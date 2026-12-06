@@ -216,7 +216,7 @@ To provide unlimited practical storage with full vanilla AI/bill/resource/trade/
 4. **Thread-Safety & Concurrency Discipline**:
    - `StorageCatalog`, `RefrigerationController`, `DynamicStackLimitCoordinator`, `MapAccountingCoordinator`, `SearchRefreshCoordinator`, and `MapComponent_ArchoStorageRegistry` protect structural mutations with synchronization locks while exposing lock-free atomic reads or immutable snapshots (`_spawnedSnapshot`, `Volatile`-accessed `_storageByCell`, `RefrigerationController` packed state bitmask + atomic `TrySetSwitchEnabled`, `StorageBucketSnapshot<TItem>`).
    - `MapComponent_ArchoStorageRegistry.TryGetExistingForMap` serves read-only hot paths without mutating `Map.components` or taking attachment locks.
-   - `Building_ArchoStorage` synchronizes `WealthCountEnabled` via `Interlocked.Exchange` and `_lastRotProcessedTick` via `Volatile`; `StoredThingGizmoPolicy`, `WealthAndResourcePatches` (`WealthCalcScope`), and `TradeAndCaravanPatches` (`_giveSoldThingDepth`) use `[ThreadStatic]` re-entrancy-safe scopes.
+   - `Building_ArchoStorage` synchronizes `WealthCountEnabled` via `Interlocked.Exchange` and `_lastRotProcessedTick` via `Volatile`; `StoredThingGizmoPolicy` and `TradeAndCaravanPatches` (`_giveSoldThingDepth`) use `[ThreadStatic]` re-entrancy-safe scopes.
 
 ### 3.3.2 `ItemGroupKey` Definition
 
@@ -279,10 +279,13 @@ To provide unlimited practical storage with full vanilla AI/bill/resource/trade/
 
 - **Wealth Count Switch (`WealthAndResourcePatches`)**:
   - Default: `ON` (`true`).
-  - `WealthWatcher.WealthItemsFilter` prefix returns `false` for `Building_ArchoStorage`, `MinifiedThing` wrapping `Building_ArchoStorage`, and spawned stored items on `Building_ArchoStorage` cells.
-  - `WealthWatcher.CalculateWealthItems` prefix/finalizer (using re-entrancy-safe `WealthCalcScope` `__state` and read-only `TryGetExistingForMap`) + `ListerThings.ThingsInGroup` postfix filters stored cell items out of `ThingRequestGroup.HaulableEver` during wealth recount so per-item `MarketValue` traversal is skipped.
-  - `WealthWatcher.CalculateWealthItems` postfix adds `MapComponent_ArchoStorageRegistry.GetTotalSpawnedTrackedWealth()` (sum of `Catalog.TotalMarketValue` for spawned cores with `WealthCountEnabled == true`) plus `innerStorage.Catalog.TotalMarketValue` for any `MinifiedThing` wrapping `Building_ArchoStorage` with `WealthCountEnabled == true`, clamping the combined total to `float.MaxValue`.
-  - When `WealthCountEnabled == false`, stored items contribute `0` wealth (both when spawned and when minified).
+  - `WealthWatcher.WealthItemsFilter` prefix returns `false` for `Building_ArchoStorage` and `MinifiedThing` wrapping `Building_ArchoStorage` so RimWorld never walks stashed `_innerContainer` items recursively.
+  - Because stored items on spawned `Building_ArchoStorage` cores physically reside on the map cells, RimWorld's `WealthWatcher.CalculateWealthItems` naturally counts them into the base item wealth total.
+  - `WealthWatcher.CalculateWealthItems` postfix delegates to `MapAccountingCoordinator.AdjustItemWealth`:
+    - When `WealthCountEnabled == true` on a spawned core, no adjustment is applied (preserving RimWorld's original wealth, which already includes the stored items).
+    - When `WealthCountEnabled == false` on a spawned (unfogged) core, `MapComponent_ArchoStorageRegistry.GetTotalSpawnedExcludedWealth()` sums `Catalog.TotalMarketValue` and subtracts it from the base total.
+    - When minified (`MinifiedThing` wrapping `Building_ArchoStorage`), `WealthItemsFilter` suppresses `_innerContainer` traversal, so `CalculateWealthItems` postfix adds `innerStorage.Catalog.TotalMarketValue` when `WealthCountEnabled == true` (and adds `0` when `WealthCountEnabled == false`).
+    - The adjusted total is clamped to `[0, float.MaxValue]`.
   - Toggling the switch calls `map.wealthWatcher.ForceRecount(allowDuringInit: false)` when `Current.ProgramState == ProgramState.Playing` and records the immediate flush in `MapAccountingCoordinator`.
 - **Resource Counter & Debounced Map Accounting (`MapAccountingCoordinator`)**:
   - Because stored items remain physically spawned on `Building_ArchoStorage`'s `SlotGroup` cells while placed on the map, RimWorld's native `ResourceCounter` counts them automatically while spawned and excludes them automatically when uninstalled (`MinifiedThing`).

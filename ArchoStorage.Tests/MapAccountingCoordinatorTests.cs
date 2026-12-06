@@ -108,5 +108,59 @@ namespace ArchoStorage.Tests
       Assert.IsTrue(totalWealthFlushes > 0);
       Assert.IsTrue(totalResourceFlushes > 0);
     }
+
+    [TestMethod]
+    public void AdjustItemWealth_PreservesBaseWhenAllSpawnedEnabled()
+    {
+      float result = MapAccountingCoordinator.AdjustItemWealth(
+        baseItemWealth: 12500f,
+        spawnedExcludedWealth: 0d,
+        minifiedIncludedWealth: 0d);
+
+      Assert.AreEqual(12500f, result);
+    }
+
+    [TestMethod]
+    public void AdjustItemWealth_SubtractsDisabledSpawnedWealthAndClampsAtZero()
+    {
+      float reduced = MapAccountingCoordinator.AdjustItemWealth(
+        baseItemWealth: 12500f,
+        spawnedExcludedWealth: 4500d,
+        minifiedIncludedWealth: 0d);
+
+      Assert.AreEqual(8000f, reduced);
+
+      float clamped = MapAccountingCoordinator.AdjustItemWealth(
+        baseItemWealth: 1000f,
+        spawnedExcludedWealth: 1500d,
+        minifiedIncludedWealth: 0d);
+
+      Assert.AreEqual(0f, clamped);
+    }
+
+    [TestMethod]
+    public void AdjustItemWealth_AddsEnabledMinifiedWealthAndHandlesCombinedAndBounds()
+    {
+      float combined = MapAccountingCoordinator.AdjustItemWealth(
+        baseItemWealth: 10000f,
+        spawnedExcludedWealth: 3000d,
+        minifiedIncludedWealth: 1200d);
+
+      Assert.AreEqual(8200f, combined);
+
+      float overflow = MapAccountingCoordinator.AdjustItemWealth(
+        baseItemWealth: float.MaxValue,
+        spawnedExcludedWealth: 0d,
+        minifiedIncludedWealth: 1e38d);
+
+      Assert.AreEqual(float.MaxValue, overflow);
+
+      float nonFiniteBase = MapAccountingCoordinator.AdjustItemWealth(
+        baseItemWealth: float.NaN,
+        spawnedExcludedWealth: 100d,
+        minifiedIncludedWealth: 500d);
+
+      Assert.AreEqual(400f, nonFiniteBase);
+    }
   }
 }

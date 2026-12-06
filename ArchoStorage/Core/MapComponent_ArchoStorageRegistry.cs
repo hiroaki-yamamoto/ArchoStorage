@@ -333,6 +333,31 @@ namespace ArchoStorage.Core
       return total > float.MaxValue ? float.MaxValue : (float)total;
     }
 
+    /// <summary>
+    /// Computes the total market value of all spawned, unfogged ArchoStorage buildings
+    /// that currently have their Wealth Count switch disabled, in O(B) lock-free time
+    /// so their stored item values can be subtracted from RimWorld's vanilla wealth total.
+    /// </summary>
+    public double GetTotalSpawnedExcludedWealth()
+    {
+      double total = 0d;
+      Building_ArchoStorage[] snapshot = _spawnedSnapshot;
+      for (int i = 0; i < snapshot.Length; i++)
+      {
+        Building_ArchoStorage b = snapshot[i];
+        if (b != null
+          && b.Spawned
+          && !b.Destroyed
+          && !b.WealthCountEnabled
+          && (map?.fogGrid == null || !b.Position.Fogged(map)))
+        {
+          total += b.Catalog.TotalMarketValue;
+        }
+      }
+
+      return total;
+    }
+
     private void RebuildSnapshotUnlocked()
     {
       _spawnedBuildingCount = _buildings.Count;
