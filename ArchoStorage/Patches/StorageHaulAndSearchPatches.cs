@@ -67,6 +67,22 @@ namespace ArchoStorage.Patches
     }
 
     /// <summary>
+    /// Prevents RimWorld's container-hauling and reinstall pipelines from treating
+    /// <see cref="Building_ArchoStorage"/>'s internal uninstall-stash container as an
+    /// interactable drop-in container when spawned.
+    /// </summary>
+    [HarmonyPatch(typeof(ThingOwnerUtility), nameof(ThingOwnerUtility.TryGetInnerInteractableThingOwner), typeof(Thing))]
+    [HarmonyPostfix]
+    public static void TryGetInnerInteractableThingOwner_Postfix(Thing thing, ref ThingOwner? __result)
+    {
+      if (__result != null
+        && StorageOwnershipPolicy.ShouldSuppressInteractableThingOwner(thing is Building_ArchoStorage))
+      {
+        __result = null;
+      }
+    }
+
+    /// <summary>
     /// Allows multiple haulers to deliver items simultaneously to cells of an
     /// <see cref="Building_ArchoStorage"/> without cell-occupancy or stack-limit blocks.
     /// </summary>

@@ -16,13 +16,15 @@ namespace ArchoStorage.Patches
   {
     private static bool IsRefrigeratedStoredItem(Thing? thing)
     {
-      if (thing == null || !thing.Spawned || thing.Destroyed || thing.def.category != ThingCategory.Item)
+      if (thing == null
+        || !thing.Spawned
+        || !MapComponent_ArchoStorageRegistry.TryGetOwningStorage(thing, thing.Map, out Building_ArchoStorage? storage)
+        || storage == null)
       {
         return false;
       }
 
-      Building_ArchoStorage? storage = MapComponent_ArchoStorageRegistry.TryGetStorageAt(thing.Map, thing.Position);
-      return storage != null && storage.IsRefrigerating;
+      return storage.IsRefrigerating;
     }
 
     // --- Visual Suppression (100% Transparent) ---

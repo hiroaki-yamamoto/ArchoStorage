@@ -199,12 +199,13 @@ namespace ArchoStorage.Core
     /// </summary>
     public static bool IsStoredItem(Thing? thing)
     {
-      if (thing == null || !thing.Spawned || thing.Destroyed || thing.def.category != ThingCategory.Item)
+      if (thing == null || !thing.Spawned || thing.Destroyed || thing.def?.category != ThingCategory.Item)
       {
         return false;
       }
 
-      return TryGetStorageAt(thing.Map, thing.Position) != null;
+      Building_ArchoStorage? storage = TryGetStorageAt(thing.Map, thing.Position);
+      return storage != null && ArchoStorageCellLayout.IsStorableCandidate(storage, thing);
     }
 
     /// <summary>
@@ -217,7 +218,7 @@ namespace ArchoStorage.Core
       out Building_ArchoStorage? storage)
     {
       storage = null;
-      if (thing == null || thing.Destroyed)
+      if (thing == null || thing.Destroyed || thing.def?.category != ThingCategory.Item)
       {
         return false;
       }
@@ -225,11 +226,23 @@ namespace ArchoStorage.Core
       if (thing.Spawned)
       {
         Map? targetMap = thing.Map ?? mapHint;
-        storage = TryGetStorageAt(targetMap, thing.Position);
-        return storage != null && storage.Spawned && !storage.Destroyed;
+        Building_ArchoStorage? candidate = TryGetStorageAt(targetMap, thing.Position);
+        if (candidate != null
+          && candidate.Spawned
+          && !candidate.Destroyed
+          && ArchoStorageCellLayout.IsStorableCandidate(candidate, thing))
+        {
+          storage = candidate;
+          return true;
+        }
+
+        return false;
       }
 
-      if (thing.ParentHolder is Building_ArchoStorage holder && holder.Spawned && !holder.Destroyed)
+      if (thing.ParentHolder is Building_ArchoStorage holder
+        && holder.Spawned
+        && !holder.Destroyed
+        && ArchoStorageCellLayout.IsStorableCandidate(holder, thing))
       {
         storage = holder;
         return true;

@@ -43,13 +43,20 @@ namespace ArchoStorage.Core
     /// </summary>
     public static bool IsStorableCandidate(Building_ArchoStorage owner, Thing? t)
     {
-      if (t == null || t.Destroyed || t == owner || t.def.category != ThingCategory.Item)
-      {
-        return false;
-      }
+      bool isNullOrDestroyed = t == null || t.Destroyed;
+      bool isSameAsOwner = ReferenceEquals(t, owner);
+      bool isItemCategory = !isNullOrDestroyed && t!.def?.category == ThingCategory.Item;
 
       // Reject ArchoStorage cores (including minified ones) to prevent nested storage recursion.
-      return t is not Building_ArchoStorage && t.GetInnerIfMinified() is not Building_ArchoStorage;
+      bool isArcho = !isNullOrDestroyed
+        && isItemCategory
+        && (t is Building_ArchoStorage || t!.GetInnerIfMinified() is Building_ArchoStorage);
+
+      return StorageOwnershipPolicy.IsStorableItemCandidate(
+        isNullOrDestroyed,
+        isSameAsOwner,
+        isItemCategory,
+        isArcho);
     }
 
     /// <summary>
