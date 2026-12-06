@@ -1,5 +1,7 @@
 # ArchoStorage
 
+[![Test](https://github.com/hiroaki-yamamoto/ArchoStorage/actions/workflows/test.yml/badge.svg)](https://github.com/hiroaki-yamamoto/ArchoStorage/actions/workflows/test.yml)
+
 > [!NOTE]
 > **AI-Assisted Development Notice:** This mod was developed with AI coding assistance (see [`About/About.xml`](About/About.xml)).
 
