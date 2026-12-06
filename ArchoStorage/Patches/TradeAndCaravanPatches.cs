@@ -14,7 +14,7 @@ namespace ArchoStorage.Patches
   public static class TradeAndCaravanPatches
   {
     [ThreadStatic]
-    private static bool _inGiveSoldThing;
+    private static int _giveSoldThingDepth;
 
     /// <summary>
     /// Safely extracts and stack-normalizes items sold from a <see cref="Building_ArchoStorage"/>
@@ -98,7 +98,7 @@ namespace ArchoStorage.Patches
       int countToGive,
       Action<Thing, int> forwardAction)
     {
-      if (_inGiveSoldThing || toGive == null || countToGive <= 0)
+      if (_giveSoldThingDepth > 0 || toGive == null || countToGive <= 0)
       {
         return true;
       }
@@ -107,7 +107,7 @@ namespace ArchoStorage.Patches
         && storage != null)
       {
         IReadOnlyList<Thing> chunks = storage.ExtractStacksForTrade(toGive, countToGive);
-        _inGiveSoldThing = true;
+        _giveSoldThingDepth++;
         try
         {
           for (int i = 0; i < chunks.Count; i++)
@@ -121,7 +121,7 @@ namespace ArchoStorage.Patches
         }
         finally
         {
-          _inGiveSoldThing = false;
+          _giveSoldThingDepth--;
         }
 
         return false;
@@ -133,7 +133,7 @@ namespace ArchoStorage.Patches
       if (countToGive > stackLimit && toGive.stackCount > stackLimit)
       {
         int remaining = Math.Min(countToGive, toGive.stackCount);
-        _inGiveSoldThing = true;
+        _giveSoldThingDepth++;
         try
         {
           while (remaining > 0 && !toGive.Destroyed && toGive.stackCount > 0)
@@ -146,7 +146,7 @@ namespace ArchoStorage.Patches
         }
         finally
         {
-          _inGiveSoldThing = false;
+          _giveSoldThingDepth--;
         }
 
         return false;

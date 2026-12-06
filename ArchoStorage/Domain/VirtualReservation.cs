@@ -64,5 +64,11 @@ namespace ArchoStorage.Domain
     {
       return HashCode.Combine(JobId, PawnId, Key, Quantity);
     }
+
+    /// <summary>Equality operator.</summary>
+    public static bool operator ==(VirtualReservation left, VirtualReservation right) => left.Equals(right);
+
+    /// <summary>Inequality operator.</summary>
+    public static bool operator !=(VirtualReservation left, VirtualReservation right) => !left.Equals(right);
   }
 }

@@ -44,7 +44,7 @@ namespace ArchoStorage.Core
     private readonly StorageCatalog<Thing> _catalog;
     private readonly RefrigerationController _refrigeration = new();
 
-    private volatile bool _wealthCountEnabled = true;
+    private int _wealthCountEnabled = 1;
     private volatile bool _forbidOnRetrieveEnabled = true;
     private int _lastRotProcessedTick;
     private int _reconcilingInternalContainerDepth;
@@ -71,15 +71,15 @@ namespace ArchoStorage.Core
     /// <summary>True if stored item market value is counted toward colony wealth.</summary>
     public bool WealthCountEnabled
     {
-      get => _wealthCountEnabled;
+      get => Volatile.Read(ref _wealthCountEnabled) != 0;
       set
       {
-        if (_wealthCountEnabled == value)
+        int next = value ? 1 : 0;
+        if (Interlocked.Exchange(ref _wealthCountEnabled, next) == next)
         {
           return;
         }
 
-        _wealthCountEnabled = value;
         TryForceWealthRecount(Map);
       }
     }
@@ -90,17 +90,16 @@ namespace ArchoStorage.Core
       get => _refrigeration.SwitchEnabled;
       set
       {
-        if (_refrigeration.SwitchEnabled == value)
+        if (!_refrigeration.TrySetSwitchEnabled(value, out bool wasRefrigerating))
         {
           return;
         }
 
-        if (_refrigeration.IsRefrigerating && !value)
+        if (wasRefrigerating && !value)
         {
-          _lastRotProcessedTick = Find.TickManager?.TicksGame ?? 0;
+          Volatile.Write(ref _lastRotProcessedTick, Find.TickManager?.TicksGame ?? 0);
         }
 
-        _refrigeration.SwitchEnabled = value;
         EvaluateRefrigerationAndPower(forceRefreshGraphic: true);
       }
     }
@@ -168,12 +167,13 @@ namespace ArchoStorage.Core
       if (!respawningAfterLoad)
       {
         int now = Find.TickManager?.TicksGame ?? 0;
-        if (!RefrigerationSwitchEnabled && _lastRotProcessedTick > 0 && now > _lastRotProcessedTick)
+        int lastRotTick = Volatile.Read(ref _lastRotProcessedTick);
+        if (!RefrigerationSwitchEnabled && lastRotTick > 0 && now > lastRotTick)
         {
-          ProcessStashedPerishableDelta(now - _lastRotProcessedTick);
+          ProcessStashedPerishableDelta(now - lastRotTick);
         }
 
-        _lastRotProcessedTick = now;
+        Volatile.Write(ref _lastRotProcessedTick, now);
       }
 
       SynchronizeSpawnedState(map);
@@ -204,9 +204,9 @@ namespace ArchoStorage.Core
         StashMapCellsToInnerContainer(previousMap);
       }
 
-      _lastRotProcessedTick = Find.TickManager?.TicksGame ?? 0;
+      Volatile.Write(ref _lastRotProcessedTick, Find.TickManager?.TicksGame ?? 0);
       _catalog.ClearAllReservations();
-      MapComponent_ArchoStorageRegistry.GetForMap(previousMap)?.Unregister(this);
+      MapComponent_ArchoStorageRegistry.TryGetExistingForMap(previousMap)?.Unregister(this);
 
       _refrigeration.IsRefrigerating = false;
       UpdatePowerOutput();
@@ -232,7 +232,7 @@ namespace ArchoStorage.Core
         DropAllStoredItemsClamped(Position, previousMap);
       }
 
-      MapComponent_ArchoStorageRegistry.GetForMap(previousMap)?.Unregister(this);
+      MapComponent_ArchoStorageRegistry.TryGetExistingForMap(previousMap)?.Unregister(this);
       base.Destroy(mode);
       NotifyMapAccountingChanged(previousMap);
     }
@@ -395,7 +395,7 @@ namespace ArchoStorage.Core
 
       Map map = Map;
       CellRect ownRect = this.OccupiedRect();
-      MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.GetForMap(map);
+      MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.TryGetExistingForMap(map);
       IntVec3 dropAnchor = ArchoStorageCellLayout.FindAdjacentOutsideCell(this, ownRect, map, registry) ?? Position;
 
       bool IsValidDropCell(IntVec3 c) =>
@@ -533,7 +533,7 @@ namespace ArchoStorage.Core
           SyncPerishableBucketsOnMap();
         }
 
-        _lastRotProcessedTick = now;
+        Volatile.Write(ref _lastRotProcessedTick, now);
       }
     }
 
@@ -543,9 +543,9 @@ namespace ArchoStorage.Core
       base.ExposeData();
       Scribe_Deep.Look(ref _innerContainer, "innerContainer", this);
 
-      bool wealthCount = _wealthCountEnabled;
+      bool wealthCount = WealthCountEnabled;
       Scribe_Values.Look(ref wealthCount, "wealthCountEnabled", true);
-      _wealthCountEnabled = wealthCount;
+      Volatile.Write(ref _wealthCountEnabled, wealthCount ? 1 : 0);
 
       bool refrigSwitch = _refrigeration.SwitchEnabled;
       Scribe_Values.Look(ref refrigSwitch, "refrigerationEnabled", true);
@@ -559,7 +559,9 @@ namespace ArchoStorage.Core
       Scribe_Values.Look(ref forbidOnRetrieve, "forbidOnRetrieveEnabled", true);
       _forbidOnRetrieveEnabled = forbidOnRetrieve;
 
-      Scribe_Values.Look(ref _lastRotProcessedTick, "lastRotProcessedTick", 0);
+      int lastRotTick = Volatile.Read(ref _lastRotProcessedTick);
+      Scribe_Values.Look(ref lastRotTick, "lastRotProcessedTick", 0);
+      Volatile.Write(ref _lastRotProcessedTick, lastRotTick);
 
       if (Scribe.mode == LoadSaveMode.PostLoadInit)
       {
@@ -596,7 +598,7 @@ namespace ArchoStorage.Core
         _catalog.DistinctGroupCount.ToString("N0")));
 
       sb.AppendLine();
-      if (_wealthCountEnabled)
+      if (WealthCountEnabled)
       {
         sb.Append("ArchoStorage_InspectWealthOn".Translate(((float)_catalog.TotalMarketValue).ToStringMoney()));
       }
@@ -727,10 +729,20 @@ namespace ArchoStorage.Core
 
       using (EnterReconcile(mapCells: false, internalContainer: true))
       {
-        _innerContainer.TryAdd(newItem, canMergeWithExistingStacks: false);
-      }
+        if (!_innerContainer.TryAdd(newItem, canMergeWithExistingStacks: false))
+        {
+          return;
+        }
 
-      _catalog.Add(newItem, ItemGroupKeyFactory.Create(newItem), ItemGroupKeyFactory.IsPerishable(newItem));
+        bool absorbed = _catalog.Add(
+          newItem,
+          ItemGroupKeyFactory.Create(newItem),
+          ItemGroupKeyFactory.IsPerishable(newItem));
+        if (absorbed && _innerContainer.Contains(newItem))
+        {
+          _innerContainer.Remove(newItem);
+        }
+      }
     }
 
     private void DeployInnerContainerToMapCells(Map map)
@@ -859,7 +871,7 @@ namespace ArchoStorage.Core
     {
       using (EnterReconcile(mapCells: true, internalContainer: true))
       {
-        MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.GetForMap(map);
+        MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.TryGetExistingForMap(map);
         bool IsNotOtherStorageCell(IntVec3 c)
         {
           Building_ArchoStorage? storageAtCell = registry?.TryGetStorageAtCell(c);
@@ -907,7 +919,7 @@ namespace ArchoStorage.Core
         for (int i = 0; i < items.Count; i++)
         {
           Thing item = items[i];
-          if (item.Destroyed || !item.Spawned)
+          if (item.Destroyed || !item.Spawned || item.stackCount <= 0)
           {
             if (_catalog.RemoveExactItem(item, key))
             {
@@ -945,32 +957,29 @@ namespace ArchoStorage.Core
 
       for (int g = 0; g < groups.Count; g++)
       {
-        ItemGroupKey key = groups[g].Key;
+        ItemGroupKey originalKey = groups[g].Key;
         List<Thing> items = groups[g].Items;
         for (int i = 0; i < items.Count; i++)
         {
           Thing item = items[i];
+          ItemGroupKey currentKey = originalKey;
           if (item.Destroyed)
           {
-            RemoveSpoiledStashedItem(item, key);
+            RemoveSpoiledStashedItem(item);
             continue;
           }
 
           CompRottable? rot = item.TryGetComp<CompRottable>();
           if (rot != null && rot.Active && rotRate > 0f)
           {
-            RotStage prevStage = rot.Stage;
             rot.RotProgress += deltaTicks * rotRate;
             if (item.Destroyed || (rot.Stage == RotStage.Dessicated && rot.PropsRot.rotDestroys))
             {
-              RemoveSpoiledStashedItem(item, key);
+              RemoveSpoiledStashedItem(item);
               continue;
             }
 
-            if (rot.Stage != prevStage)
-            {
-              ReindexStashedItemGroup(item, key);
-            }
+            currentKey = ReindexStashedItemGroup(item, currentKey);
           }
 
           CompTemperatureDamaged? tempDmg = item.TryGetComp<CompTemperatureDamaged>();
@@ -984,18 +993,22 @@ namespace ArchoStorage.Core
 
             if (item.Destroyed)
             {
-              RemoveSpoiledStashedItem(item, key);
+              RemoveSpoiledStashedItem(item);
+            }
+            else
+            {
+              ReindexStashedItemGroup(item, currentKey);
             }
           }
         }
       }
     }
 
-    private void RemoveSpoiledStashedItem(Thing item, ItemGroupKey key)
+    private void RemoveSpoiledStashedItem(Thing item)
     {
       using (EnterReconcile(mapCells: false, internalContainer: true))
       {
-        _catalog.RemoveExactItem(item, key);
+        _catalog.RemoveExactItem(item);
         if (_innerContainer.Contains(item))
         {
           _innerContainer.Remove(item);
@@ -1008,18 +1021,27 @@ namespace ArchoStorage.Core
       }
     }
 
-    private void ReindexStashedItemGroup(Thing item, ItemGroupKey oldKey)
+    private ItemGroupKey ReindexStashedItemGroup(Thing item, ItemGroupKey oldKey)
     {
       ItemGroupKey newKey = ItemGroupKeyFactory.Create(item);
       if (newKey.Equals(oldKey))
       {
-        return;
+        return oldKey;
       }
 
-      if (_catalog.RemoveExactItem(item, oldKey))
+      using (EnterReconcile(mapCells: false, internalContainer: true))
       {
-        _catalog.Add(item, newKey, ItemGroupKeyFactory.IsPerishable(item));
+        if (_catalog.RemoveExactItem(item, oldKey))
+        {
+          bool absorbed = _catalog.Add(item, newKey, ItemGroupKeyFactory.IsPerishable(item));
+          if (absorbed && _innerContainer.Contains(item))
+          {
+            _innerContainer.Remove(item);
+          }
+        }
       }
+
+      return newKey;
     }
 
     private void RebuildCatalogFromInnerContainer()
@@ -1135,13 +1157,13 @@ namespace ArchoStorage.Core
 
       bool requestWealth = MapAccountingCoordinator.ShouldRequestWealthRecount(
         wealthEventKind,
-        _wealthCountEnabled);
+        WealthCountEnabled);
       if (!requestWealth && !resourceCountsChanged)
       {
         return;
       }
 
-      MapComponent_ArchoStorageRegistry.GetForMap(map)?.RequestDeferredAccounting(
+      MapComponent_ArchoStorageRegistry.TryGetExistingForMap(map)?.RequestDeferredAccounting(
         requestWealth,
         resourceCountsChanged);
     }
@@ -1163,7 +1185,7 @@ namespace ArchoStorage.Core
 
       if (flushedWealth || flushedResources)
       {
-        MapComponent_ArchoStorageRegistry.GetForMap(map)?.RecordImmediateAccountingFlush(
+        MapComponent_ArchoStorageRegistry.TryGetExistingForMap(map)?.RecordImmediateAccountingFlush(
           flushedWealth,
           flushedResources);
       }
@@ -1173,7 +1195,7 @@ namespace ArchoStorage.Core
     {
       if (TryForceWealthRecountCore(map))
       {
-        MapComponent_ArchoStorageRegistry.GetForMap(map)?.RecordImmediateAccountingFlush(
+        MapComponent_ArchoStorageRegistry.TryGetExistingForMap(map)?.RecordImmediateAccountingFlush(
           wealth: true,
           resourceCounts: false);
       }

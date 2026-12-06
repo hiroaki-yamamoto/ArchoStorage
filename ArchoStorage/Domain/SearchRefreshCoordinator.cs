@@ -105,7 +105,7 @@ namespace ArchoStorage.Domain
           return true;
         }
 
-        return (currentTick - _lastCheckTick) >= _minTickInterval
+        return ((long)currentTick - _lastCheckTick) >= _minTickInterval
           && (currentRealtimeSeconds - _lastCheckRealtime) >= _minRealtimeSeconds;
       }
     }

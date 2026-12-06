@@ -13,6 +13,26 @@ namespace ArchoStorage.Patches
   [HarmonyPatch]
   public static class WealthAndResourcePatches
   {
+    /// <summary>
+    /// Saves the outer thread-local wealth calculation context to ensure re-entrancy safety.
+    /// </summary>
+    public readonly struct WealthCalcScope
+    {
+      internal WealthCalcScope(
+        Map? previousMap,
+        MapComponent_ArchoStorageRegistry? previousRegistry,
+        bool isNested)
+      {
+        PreviousMap = previousMap;
+        PreviousRegistry = previousRegistry;
+        IsNested = isNested;
+      }
+
+      internal Map? PreviousMap { get; }
+      internal MapComponent_ArchoStorageRegistry? PreviousRegistry { get; }
+      internal bool IsNested { get; }
+    }
+
     [ThreadStatic]
     private static Map? _wealthCalcMap;
 
@@ -23,7 +43,7 @@ namespace ArchoStorage.Patches
     private static List<Thing>? _filteredHaulablesBuffer;
 
     /// <summary>
-    /// Prevents <see cref="WealthWatcher.CalculateWealthItems"/> from recursively walking
+    /// Prevents <c>WealthWatcher.CalculateWealthItems</c> from recursively walking
     /// stashed items inside <see cref="Building_ArchoStorage"/> (e.g., when minified).
     /// </summary>
     [HarmonyPatch(typeof(WealthWatcher), nameof(WealthWatcher.WealthItemsFilter))]
@@ -52,42 +72,53 @@ namespace ArchoStorage.Patches
     }
 
     /// <summary>
-    /// Marks the active map during <see cref="WealthWatcher.CalculateWealthItems"/> so
+    /// Marks the active map during <c>WealthWatcher.CalculateWealthItems</c> so
     /// <see cref="ListerThings.ThingsInGroup"/> skips per-item market value evaluation
     /// on items resting inside spawned <see cref="Building_ArchoStorage"/> cores.
     /// </summary>
     [HarmonyPatch(typeof(WealthWatcher), "CalculateWealthItems")]
     [HarmonyPrefix]
-    public static void CalculateWealthItems_Prefix(Map ___map)
+    public static void CalculateWealthItems_Prefix(Map ___map, out WealthCalcScope __state)
     {
+      __state = new WealthCalcScope(_wealthCalcMap, _wealthCalcRegistry, isNested: _wealthCalcMap != null);
       if (___map == null)
       {
+        _wealthCalcMap = null;
+        _wealthCalcRegistry = null;
         return;
       }
 
-      MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.GetForMap(___map);
+      MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.TryGetExistingForMap(___map);
       if (registry != null && registry.HasSpawnedBuildings)
       {
         _wealthCalcMap = ___map;
         _wealthCalcRegistry = registry;
       }
+      else
+      {
+        _wealthCalcMap = null;
+        _wealthCalcRegistry = null;
+      }
     }
 
     /// <summary>
-    /// Clears wealth calculation context even if an exception occurs.
+    /// Restores the outer wealth calculation context even if an exception occurs.
     /// </summary>
     [HarmonyPatch(typeof(WealthWatcher), "CalculateWealthItems")]
     [HarmonyFinalizer]
-    public static void CalculateWealthItems_Finalizer()
+    public static void CalculateWealthItems_Finalizer(WealthCalcScope __state)
     {
-      _wealthCalcMap = null;
-      _wealthCalcRegistry = null;
-      _filteredHaulablesBuffer?.Clear();
+      _wealthCalcMap = __state.PreviousMap;
+      _wealthCalcRegistry = __state.PreviousRegistry;
+      if (!__state.IsNested)
+      {
+        _filteredHaulablesBuffer?.Clear();
+      }
     }
 
     /// <summary>
     /// Filters out items resting on <see cref="Building_ArchoStorage"/> cells during
-    /// <see cref="WealthWatcher.CalculateWealthItems"/> so they are counted once via
+    /// <c>WealthWatcher.CalculateWealthItems</c> so they are counted once via
     /// cached <see cref="Building_ArchoStorage.Catalog"/> totals according to each
     /// building's Wealth Count switch.
     /// </summary>
@@ -144,10 +175,11 @@ namespace ArchoStorage.Patches
         return;
       }
 
-      MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.GetForMap(___map);
+      double addedWealth = 0d;
+      MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.TryGetExistingForMap(___map);
       if (registry != null)
       {
-        __result += registry.GetTotalSpawnedTrackedWealth();
+        addedWealth += registry.GetTotalSpawnedTrackedWealth();
       }
 
       List<Thing>? minifiedThings = ___map.listerThings?.ThingsInGroup(ThingRequestGroup.MinifiedThing);
@@ -159,9 +191,15 @@ namespace ArchoStorage.Patches
             && mt.InnerThing is Building_ArchoStorage innerStorage
             && innerStorage.WealthCountEnabled)
           {
-            __result += (float)innerStorage.Catalog.TotalMarketValue;
+            addedWealth += innerStorage.Catalog.TotalMarketValue;
           }
         }
+      }
+
+      if (addedWealth > 0d)
+      {
+        double combined = __result + addedWealth;
+        __result = combined > float.MaxValue ? float.MaxValue : (float)combined;
       }
     }
 

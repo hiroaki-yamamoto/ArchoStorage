@@ -89,6 +89,38 @@ namespace ArchoStorage.Core
     }
 
     /// <summary>
+    /// Looks up an existing registry component for <paramref name="map"/> without mutating
+    /// <see cref="Map.components"/> or taking attachment locks on read-only hot paths.
+    /// </summary>
+    public static MapComponent_ArchoStorageRegistry? TryGetExistingForMap(Map? map)
+    {
+      if (map == null)
+      {
+        return null;
+      }
+
+      if (MapCache.TryGetValue(map, out MapComponent_ArchoStorageRegistry? cached))
+      {
+        return cached;
+      }
+
+      List<MapComponent>? components = map.components;
+      if (components != null)
+      {
+        for (int i = 0; i < components.Count; i++)
+        {
+          if (components[i] is MapComponent_ArchoStorageRegistry existing)
+          {
+            MapCache.AddOrUpdate(map, existing);
+            return existing;
+          }
+        }
+      }
+
+      return null;
+    }
+
+    /// <summary>
     /// Gets or creates the registry component for <paramref name="map"/> in a thread-safe manner.
     /// </summary>
     public static MapComponent_ArchoStorageRegistry? GetForMap(Map? map)
@@ -127,7 +159,7 @@ namespace ArchoStorage.Core
 
     /// <summary>
     /// Looks up the spawned <see cref="Building_ArchoStorage"/> occupying <paramref name="cell"/>
-    /// on <paramref name="map"/> in O(1) lock-free array lookup.
+    /// on <paramref name="map"/> in O(1) lock-free array lookup without mutating map state.
     /// </summary>
     public static Building_ArchoStorage? TryGetStorageAt(Map? map, IntVec3 cell)
     {
@@ -136,7 +168,7 @@ namespace ArchoStorage.Core
         return null;
       }
 
-      MapComponent_ArchoStorageRegistry? registry = GetForMap(map);
+      MapComponent_ArchoStorageRegistry? registry = TryGetExistingForMap(map);
       return registry?.TryGetStorageAtCell(cell);
     }
 
@@ -158,7 +190,7 @@ namespace ArchoStorage.Core
       }
 
       int idx = map.cellIndices.CellToIndex(cell);
-      return (uint)idx < (uint)grid.Length ? grid[idx] : null;
+      return (uint)idx < (uint)grid.Length ? Volatile.Read(ref grid[idx]) : null;
     }
 
     /// <summary>
@@ -219,8 +251,8 @@ namespace ArchoStorage.Core
       lock (_syncRoot)
       {
         _buildings.Add(building);
-        RebuildSnapshotUnlocked();
         SetBuildingCellsUnlocked(building, building);
+        RebuildSnapshotUnlocked();
       }
     }
 
@@ -237,8 +269,8 @@ namespace ArchoStorage.Core
       lock (_syncRoot)
       {
         _buildings.Remove(building);
-        RebuildSnapshotUnlocked();
         SetBuildingCellsUnlocked(building, null, onlyIfOwnedBy: building);
+        RebuildSnapshotUnlocked();
       }
     }
 
@@ -340,9 +372,9 @@ namespace ArchoStorage.Core
         int idx = map.cellIndices.CellToIndex(cell);
         if ((uint)idx < (uint)grid.Length)
         {
-          if (onlyIfOwnedBy == null || ReferenceEquals(grid[idx], onlyIfOwnedBy))
+          if (onlyIfOwnedBy == null || ReferenceEquals(Volatile.Read(ref grid[idx]), onlyIfOwnedBy))
           {
-            grid[idx] = value;
+            Volatile.Write(ref grid[idx], value);
           }
         }
       }

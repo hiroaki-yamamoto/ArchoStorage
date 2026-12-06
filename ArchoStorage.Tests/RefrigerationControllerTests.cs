@@ -100,5 +100,33 @@ namespace ArchoStorage.Tests
       Assert.IsTrue(ctrl.IsRefrigerating);
       Assert.AreEqual(-RefrigerationController.FixedWatts, ctrl.GetDesiredPowerOutput());
     }
+
+    [TestMethod]
+    public void TrySetSwitchEnabled_AtomicallyReportsTransitionAndPriorState()
+    {
+      var ctrl = new RefrigerationController();
+      Assert.IsTrue(ctrl.SwitchEnabled);
+      Assert.IsTrue(ctrl.IsRefrigerating);
+
+      // No-op write returns false.
+      Assert.IsFalse(ctrl.TrySetSwitchEnabled(true, out bool wasRefrigNoOp));
+      Assert.IsTrue(wasRefrigNoOp);
+
+      // Disabling reports true and captures that refrigeration was active.
+      Assert.IsTrue(ctrl.TrySetSwitchEnabled(false, out bool wasRefrigBeforeOff));
+      Assert.IsTrue(wasRefrigBeforeOff);
+      Assert.IsFalse(ctrl.SwitchEnabled);
+      Assert.AreEqual(0f, ctrl.GetRequiredWatts());
+      Assert.AreEqual(0f, ctrl.GetDesiredPowerOutput());
+
+      ctrl.Evaluate(isSpawned: true, hasPowerNet: true, hasActivePowerSource: true, compPowerOn: true, netSurplusWatts: 2000f);
+      Assert.IsFalse(ctrl.IsRefrigerating);
+
+      // Re-enabling reports true and captures that refrigeration was not active.
+      Assert.IsTrue(ctrl.TrySetSwitchEnabled(true, out bool wasRefrigBeforeOn));
+      Assert.IsFalse(wasRefrigBeforeOn);
+      Assert.IsTrue(ctrl.SwitchEnabled);
+      Assert.AreEqual(RefrigerationController.FixedWatts, ctrl.GetRequiredWatts());
+    }
   }
 }

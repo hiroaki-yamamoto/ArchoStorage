@@ -613,5 +613,121 @@ namespace ArchoStorage.Tests
       catalog.Clear();
       Assert.IsGreaterThan(sv, catalog.StructureVersion);
     }
+
+    [TestMethod]
+    public void GetAvailableCountForJob_IncludesOwnReservationAtomically()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var key = new ItemGroupKey("Steel");
+      catalog.Add(new FakeItem("Steel", 100, 75, 1.9), key, isPerishable: false);
+
+      Assert.IsFalse(catalog.HasActiveReservations);
+      Assert.IsTrue(catalog.TryReserve(10, "Pawn_1", key, 70));
+      Assert.IsTrue(catalog.TryReserve(20, "Pawn_2", key, 20));
+      Assert.IsTrue(catalog.HasActiveReservations);
+
+      Assert.AreEqual(10L, catalog.GetAvailableCountForJob(key, jobId: null));
+      Assert.AreEqual(80L, catalog.GetAvailableCountForJob(key, jobId: 10));
+      Assert.AreEqual(30L, catalog.GetAvailableCountForJob(key, jobId: 20));
+      Assert.AreEqual(10L, catalog.GetAvailableCountForJob(key, jobId: 99));
+      Assert.AreEqual(0L, catalog.GetAvailableCountForJob(new ItemGroupKey("Missing"), jobId: 10));
+
+      catalog.ReleaseReservation(10);
+      Assert.IsTrue(catalog.HasActiveReservations);
+      catalog.ReleaseReservation(20);
+      Assert.IsFalse(catalog.HasActiveReservations);
+      Assert.AreEqual(100L, catalog.GetAvailableCountForJob(key, jobId: 10));
+    }
+
+    [TestMethod]
+    public void TryCopyBucketItems_CopiesUpToCapacityAndReturnsFalseOnOverflow()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var key = new ItemGroupKey("Steel");
+      var buffer = new FakeItem[4];
+
+      Assert.IsTrue(catalog.TryCopyBucketItems(key, buffer, out int emptyCount));
+      Assert.AreEqual(0, emptyCount);
+
+      var s0 = new FakeItem("Steel", 50, 75, 1.9);
+      var s1 = new FakeItem("Steel", 50, 75, 1.9);
+      var s2 = new FakeItem("Steel", 50, 75, 1.9);
+      var s3 = new FakeItem("Steel", 50, 75, 1.9);
+      catalog.RegisterPlacedItem(s0, key, isPerishable: false);
+      catalog.RegisterPlacedItem(s1, key, isPerishable: false);
+      catalog.RegisterPlacedItem(s2, key, isPerishable: false);
+      catalog.RegisterPlacedItem(s3, key, isPerishable: false);
+
+      Assert.IsTrue(catalog.TryCopyBucketItems(key, buffer, out int copied));
+      Assert.AreEqual(4, copied);
+      Assert.AreSame(s0, buffer[0]);
+      Assert.AreSame(s3, buffer[3]);
+
+      // Adding a 5th stack overflows a 4-element destination span cleanly.
+      var s4 = new FakeItem("Steel", 50, 75, 1.9);
+      catalog.RegisterPlacedItem(s4, key, isPerishable: false);
+      Assert.IsFalse(catalog.TryCopyBucketItems(key, buffer, out int overflowCopied));
+      Assert.AreEqual(0, overflowCopied);
+    }
+
+    [TestMethod]
+    public void FillEvenCellCounts_MatchesComputeEvenCellCounts()
+    {
+      Span<int> buffer = stackalloc int[4];
+
+      Assert.AreEqual(0, StorageCatalog<FakeItem>.FillEvenCellCounts(0, buffer));
+
+      int c1 = StorageCatalog<FakeItem>.FillEvenCellCounts(1, buffer);
+      Assert.AreEqual(1, c1);
+      Assert.AreEqual(1, buffer[0]);
+
+      int c10 = StorageCatalog<FakeItem>.FillEvenCellCounts(10, buffer);
+      Assert.AreEqual(4, c10);
+      CollectionAssert.AreEqual(new[] { 3, 3, 2, 2 }, buffer[..c10].ToArray());
+
+      int c5000 = StorageCatalog<FakeItem>.FillEvenCellCounts(5000, buffer);
+      Assert.AreEqual(4, c5000);
+      CollectionAssert.AreEqual(new[] { 1250, 1250, 1250, 1250 }, buffer[..c5000].ToArray());
+    }
+
+    [TestMethod]
+    public void RegisterPlacedItem_ReindexesWhenItemMovesToNewKeyWithoutDuplication()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var freshKey = new ItemGroupKey("MealSimple", rotStage: 0, rotBucket: 0);
+      var agingKey = new ItemGroupKey("MealSimple", rotStage: 0, rotBucket: 5);
+      var meal = new FakeItem("MealSimple", 10, 10, 12.0);
+
+      Assert.IsTrue(catalog.RegisterPlacedItem(meal, freshKey, isPerishable: true));
+      Assert.AreEqual(10L, catalog.TotalItemCount);
+      Assert.AreEqual(1, catalog.DistinctGroupCount);
+      Assert.AreEqual(1, catalog.PerishableGroupCount);
+
+      // Re-registering the same live instance under a new key moves it cleanly.
+      Assert.IsTrue(catalog.RegisterPlacedItem(meal, agingKey, isPerishable: true));
+      Assert.AreEqual(10L, catalog.TotalItemCount);
+      Assert.AreEqual(120.0, catalog.TotalMarketValue, 0.001);
+      Assert.AreEqual(1, catalog.DistinctGroupCount);
+      Assert.AreEqual(1, catalog.PerishableGroupCount);
+      Assert.IsTrue(catalog.TryGetItemKey(meal, out ItemGroupKey currentKey));
+      Assert.AreEqual(agingKey, currentKey);
+      Assert.AreEqual(0L, catalog.GetAvailableCount(freshKey));
+      Assert.AreEqual(10L, catalog.GetAvailableCount(agingKey));
+    }
+
+    [TestMethod]
+    public void VirtualReservation_EqualityOperatorsMatchEquals()
+    {
+      var key = new ItemGroupKey("Steel");
+      var r1 = new VirtualReservation(1, "Pawn_1", key, 5);
+      var r2 = new VirtualReservation(1, "Pawn_1", key, 5);
+      var r3 = new VirtualReservation(1, "Pawn_1", key, 10);
+
+      Assert.IsTrue(r1 == r2);
+      Assert.IsFalse(r1 != r2);
+      Assert.IsTrue(r1 != r3);
+      Assert.IsFalse(r1 == r3);
+      Assert.AreEqual(r1.GetHashCode(), r2.GetHashCode());
+    }
   }
 }

@@ -2,34 +2,30 @@ namespace ArchoStorage.Domain
 {
   /// <summary>
   /// Encapsulates thread-safe cryo-stasis refrigeration state, fixed power demand (1,200 W),
-  /// and anti-oscillation brownout hysteresis.
+  /// and anti-oscillation brownout hysteresis. All state queries are lock-free and atomic.
   /// </summary>
   public sealed class RefrigerationController
   {
     /// <summary>Fixed power consumed in watts when refrigeration is active.</summary>
     public const float FixedWatts = 1200.0f;
 
+    private const int SwitchEnabledFlag = 1;
+    private const int IsRefrigeratingFlag = 2;
+
     private readonly object _syncRoot = new();
-    private bool _switchEnabled = true;
-    private bool _isRefrigerating = true;
+    private int _stateFlags = SwitchEnabledFlag | IsRefrigeratingFlag;
 
     /// <summary>
     /// User-controlled refrigeration switch state (defaults to ON).
     /// </summary>
     public bool SwitchEnabled
     {
-      get
-      {
-        lock (_syncRoot)
-        {
-          return _switchEnabled;
-        }
-      }
+      get => (Volatile.Read(ref _stateFlags) & SwitchEnabledFlag) != 0;
       set
       {
         lock (_syncRoot)
         {
-          _switchEnabled = value;
+          SetFlagsUnlocked(value, (_stateFlags & IsRefrigeratingFlag) != 0);
         }
       }
     }
@@ -39,19 +35,36 @@ namespace ArchoStorage.Domain
     /// </summary>
     public bool IsRefrigerating
     {
-      get
-      {
-        lock (_syncRoot)
-        {
-          return _isRefrigerating;
-        }
-      }
+      get => (Volatile.Read(ref _stateFlags) & IsRefrigeratingFlag) != 0;
       set
       {
         lock (_syncRoot)
         {
-          _isRefrigerating = value;
+          SetFlagsUnlocked((_stateFlags & SwitchEnabledFlag) != 0, value);
         }
+      }
+    }
+
+    /// <summary>
+    /// Atomically updates <see cref="SwitchEnabled"/> to <paramref name="value"/> and reports
+    /// whether the switch actually changed as well as whether refrigeration was active prior to the change.
+    /// </summary>
+    /// <param name="value">Desired switch state.</param>
+    /// <param name="wasRefrigerating">True if cryo-stasis was actively refrigerating prior to the update.</param>
+    /// <returns>True if <see cref="SwitchEnabled"/> changed; false if it already matched <paramref name="value"/>.</returns>
+    public bool TrySetSwitchEnabled(bool value, out bool wasRefrigerating)
+    {
+      lock (_syncRoot)
+      {
+        bool currentSwitch = (_stateFlags & SwitchEnabledFlag) != 0;
+        wasRefrigerating = (_stateFlags & IsRefrigeratingFlag) != 0;
+        if (currentSwitch == value)
+        {
+          return false;
+        }
+
+        SetFlagsUnlocked(value, wasRefrigerating);
+        return true;
       }
     }
 
@@ -61,10 +74,7 @@ namespace ArchoStorage.Domain
     /// <returns>Required watts (1,200 W when switch is ON, 0 W when OFF).</returns>
     public float GetRequiredWatts()
     {
-      lock (_syncRoot)
-      {
-        return _switchEnabled ? FixedWatts : 0f;
-      }
+      return (Volatile.Read(ref _stateFlags) & SwitchEnabledFlag) != 0 ? FixedWatts : 0f;
     }
 
     /// <summary>
@@ -73,10 +83,10 @@ namespace ArchoStorage.Domain
     /// <returns>Negative watts (-1,200 W) when actively refrigerating; 0 when OFF or suspended.</returns>
     public float GetDesiredPowerOutput()
     {
-      lock (_syncRoot)
-      {
-        return _switchEnabled && _isRefrigerating ? -FixedWatts : 0f;
-      }
+      int flags = Volatile.Read(ref _stateFlags);
+      return (flags & (SwitchEnabledFlag | IsRefrigeratingFlag)) == (SwitchEnabledFlag | IsRefrigeratingFlag)
+        ? -FixedWatts
+        : 0f;
     }
 
     /// <summary>
@@ -99,20 +109,20 @@ namespace ArchoStorage.Domain
     {
       lock (_syncRoot)
       {
-        bool previous = _isRefrigerating;
+        bool switchEnabled = (_stateFlags & SwitchEnabledFlag) != 0;
+        bool previous = (_stateFlags & IsRefrigeratingFlag) != 0;
+        bool next = previous;
 
-        if (!isSpawned || !_switchEnabled || !hasPowerNet || !hasActivePowerSource)
+        if (!isSpawned || !switchEnabled || !hasPowerNet || !hasActivePowerSource)
         {
-          _isRefrigerating = false;
-          return previous != _isRefrigerating;
+          next = false;
         }
-
-        if (_isRefrigerating)
+        else if (previous)
         {
           // Suspend if grid blacked out or net consumption exceeds generation.
           if (!compPowerOn || netSurplusWatts < -0.01f)
           {
-            _isRefrigerating = false;
+            next = false;
           }
         }
         else
@@ -121,12 +131,24 @@ namespace ArchoStorage.Domain
           // so generation strictly meets or exceeds total consumption.
           if (netSurplusWatts >= FixedWatts)
           {
-            _isRefrigerating = true;
+            next = true;
           }
         }
 
-        return previous != _isRefrigerating;
+        if (next != previous)
+        {
+          SetFlagsUnlocked(switchEnabled, next);
+          return true;
+        }
+
+        return false;
       }
+    }
+
+    private void SetFlagsUnlocked(bool switchEnabled, bool isRefrigerating)
+    {
+      int flags = (switchEnabled ? SwitchEnabledFlag : 0) | (isRefrigerating ? IsRefrigeratingFlag : 0);
+      Volatile.Write(ref _stateFlags, flags);
     }
   }
 }

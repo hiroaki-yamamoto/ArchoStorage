@@ -90,11 +90,8 @@ namespace ArchoStorage.Integration
 
     private ReflectionSidearmBridge()
     {
-      _isModActive = DetectActiveMod();
-      if (!_isModActive)
-      {
-        return;
-      }
+      bool activeByModList = DetectActiveModByPackageId();
+      bool activeByAssembly = false;
 
       Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
       for (int i = 0; i < assemblies.Length; i++)
@@ -106,10 +103,13 @@ namespace ArchoStorage.Integration
           continue;
         }
 
+        activeByAssembly = true;
         _equipSpecificWeapon ??= FindAndCompileEquipDelegate(asm);
         _informMemoryAdded ??= FindAndCompileMemoryInformDelegate(asm);
         _canCarrySidearm ??= FindAndCompileCanCarryDelegate(asm);
       }
+
+      _isModActive = activeByModList || activeByAssembly;
     }
 
     /// <summary>
@@ -199,24 +199,27 @@ namespace ArchoStorage.Integration
       }
 
       // Secondary path: add to inventory + compiled delegate to CompSidearmMemory.
-      try
+      if (_informMemoryAdded != null)
       {
-        bool added = pawn.inventory?.innerContainer?.TryAddOrTransfer(weapon, false) ?? false;
-        if (added && _informMemoryAdded != null)
+        try
         {
-          _informMemoryAdded(pawn, weapon);
-          return true;
+          bool added = pawn.inventory?.innerContainer?.TryAddOrTransfer(weapon, false) ?? false;
+          if (added)
+          {
+            _informMemoryAdded(pawn, weapon);
+            return true;
+          }
         }
-      }
-      catch (Exception ex)
-      {
-        Log.Error($"[ArchoStorage] Failed to equip sidearm via delegate bridge: {ex}");
+        catch (Exception ex)
+        {
+          Log.Error($"[ArchoStorage] Failed to equip sidearm via delegate bridge: {ex}");
+        }
       }
 
       return false;
     }
 
-    private static bool DetectActiveMod()
+    private static bool DetectActiveModByPackageId()
     {
       try
       {
@@ -231,16 +234,6 @@ namespace ArchoStorage.Integration
       catch
       {
         // Safe fallback for unit test / non-loaded environments.
-      }
-
-      Assembly[] assemblies = AppDomain.CurrentDomain.GetAssemblies();
-      for (int i = 0; i < assemblies.Length; i++)
-      {
-        string? name = assemblies[i].GetName().Name;
-        if (name != null && ContainsOrdinalIgnoreCase(SidearmAssemblyNames, name))
-        {
-          return true;
-        }
       }
 
       return false;

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using ArchoStorage.Domain;
 using RimWorld;
 using Verse;
@@ -11,6 +12,30 @@ namespace ArchoStorage.Core
   internal static class ArchoStorageCellLayout
   {
     private const int MaxCellsPerBuilding = 4;
+
+    [InlineArray(MaxCellsPerBuilding)]
+    private struct CellBuffer4
+    {
+      private IntVec3 _element0;
+    }
+
+    [InlineArray(MaxCellsPerBuilding)]
+    private struct ThingSlotBuffer4
+    {
+      private Thing? _element0;
+    }
+
+    [InlineArray(MaxCellsPerBuilding)]
+    private struct ThingBuffer4
+    {
+      private Thing _element0;
+    }
+
+    [InlineArray(MaxCellsPerBuilding)]
+    private struct IntSlotBuffer4
+    {
+      private int _element0;
+    }
 
     /// <summary>
     /// Returns true if <paramref name="t"/> is an eligible item for storage inside
@@ -28,20 +53,20 @@ namespace ArchoStorage.Core
     }
 
     /// <summary>
-    /// Collects all in-bounds footprint cells occupied by <paramref name="owner"/>.
+    /// Fills <paramref name="destination"/> with all in-bounds footprint cells occupied by <paramref name="owner"/>.
     /// </summary>
-    public static List<IntVec3> GetStorageCells(Building_ArchoStorage owner, Map map)
+    private static int FillStorageCells(Building_ArchoStorage owner, Map map, Span<IntVec3> destination)
     {
-      var cells = new List<IntVec3>(MaxCellsPerBuilding);
+      int count = 0;
       foreach (IntVec3 cell in owner.OccupiedRect())
       {
-        if (cell.InBounds(map))
+        if (cell.InBounds(map) && count < destination.Length)
         {
-          cells.Add(cell);
+          destination[count++] = cell;
         }
       }
 
-      return cells;
+      return count;
     }
 
     /// <summary>
@@ -81,13 +106,19 @@ namespace ArchoStorage.Core
       StorageCatalog<Thing> catalog,
       Map map)
     {
-      List<IntVec3> cells = GetStorageCells(owner, map);
-      if (cells.Count == 0)
+      CellRect rect = owner.OccupiedRect();
+      CellBuffer4 cellBuffer = default;
+      Span<IntVec3> cellSpan = rect.Area <= MaxCellsPerBuilding
+        ? cellBuffer
+        : new IntVec3[rect.Area];
+      int cellCount = FillStorageCells(owner, map, cellSpan);
+      if (cellCount == 0)
       {
         catalog.Clear();
         return;
       }
 
+      ReadOnlySpan<IntVec3> cells = cellSpan[..cellCount];
       List<Thing> allCellItems = CollectAllItemsOnCells(owner, map);
       var entries = new List<(Thing Item, ItemGroupKey Key, bool IsPerishable)>(allCellItems.Count);
       var perKeyCellStacks = new Dictionary<ItemGroupKey, Thing?[]>();
@@ -112,7 +143,7 @@ namespace ArchoStorage.Core
 
         if (!perKeyCellStacks.TryGetValue(key, out Thing?[]? slots))
         {
-          slots = new Thing?[cells.Count];
+          slots = new Thing?[cells.Length];
           perKeyCellStacks.Add(key, slots);
         }
 
@@ -149,6 +180,11 @@ namespace ArchoStorage.Core
 
       // If any stackable key has an oversized stack and unoccupied cells (e.g., partial migration),
       // split evenly across up to 4 cells.
+      IntSlotBuffer4 targetSlotBuffer = default;
+      Span<int> targetSlotSpan = cells.Length <= MaxCellsPerBuilding
+        ? targetSlotBuffer
+        : new int[cells.Length];
+
       foreach (KeyValuePair<ItemGroupKey, Thing?[]> kvp in perKeyCellStacks)
       {
         Thing?[] slots = kvp.Value;
@@ -161,15 +197,15 @@ namespace ArchoStorage.Core
         if (sole != null && sole.stackCount > sole.def.stackLimit && sole.stackCount >= 2)
         {
           bool isPerishable = ItemGroupKeyFactory.IsPerishable(sole);
-          List<int> targetSlots = CollectAvailableSlotIndices(slots, soleIdx);
+          int targetCount = CollectAvailableSlotIndices(slots, soleIdx, targetSlotSpan);
           SplitOversizedStackAcrossSlots(
             sole,
             cells,
-            targetSlots,
+            targetSlotSpan[..targetCount],
             map,
-            onSplitCreated: split =>
+            onSplitCreated: (split, slotIdx) =>
             {
-              slots[FindCellIndex(cells, split.Position)] = split;
+              slots[slotIdx] = split;
               entries.Add((split, kvp.Key, isPerishable));
             },
             dirtyMapMesh: false);
@@ -178,7 +214,7 @@ namespace ArchoStorage.Core
 
       if (allCellItems.Count > 0 && map.mapDrawer != null)
       {
-        for (int i = 0; i < cells.Count; i++)
+        for (int i = 0; i < cells.Length; i++)
         {
           map.mapDrawer.MapMeshDirty(cells[i], MapMeshFlagDefOf.Things);
         }
@@ -190,6 +226,7 @@ namespace ArchoStorage.Core
     /// <summary>
     /// Places or merges <paramref name="incoming"/> onto <paramref name="owner"/>'s 4 map cells,
     /// distributing oversized stackables across empty cells or absorbing into the smallest existing stack.
+    /// Uses stack-allocated inline buffers for standard 2x2 footprints to avoid heap allocations.
     /// </summary>
     public static void PlaceOrMergeOnCells(
       Building_ArchoStorage owner,
@@ -199,11 +236,18 @@ namespace ArchoStorage.Core
       bool isPerishable,
       Map map)
     {
-      List<IntVec3> cells = GetStorageCells(owner, map);
-      if (cells.Count == 0)
+      CellRect rect = owner.OccupiedRect();
+      CellBuffer4 cellBuffer = default;
+      Span<IntVec3> cellSpan = rect.Area <= MaxCellsPerBuilding
+        ? cellBuffer
+        : new IntVec3[rect.Area];
+      int cellCount = FillStorageCells(owner, map, cellSpan);
+      if (cellCount == 0)
       {
         return;
       }
+
+      ReadOnlySpan<IntVec3> cells = cellSpan[..cellCount];
 
       if (incoming.def.stackLimit <= 1)
       {
@@ -218,28 +262,28 @@ namespace ArchoStorage.Core
         return;
       }
 
-      // Collect existing stacks of the same ItemGroupKey on our cells.
-      IReadOnlyList<Thing> existing = catalog.GetBucketItems(key);
-      var slots = new Thing?[cells.Count];
+      // Collect existing stacks of the same ItemGroupKey on our cells without heap allocation in the common 4-cell case.
+      ThingSlotBuffer4 slotBuffer = default;
+      Span<Thing?> slots = cells.Length <= MaxCellsPerBuilding
+        ? ((Span<Thing?>)slotBuffer)[..cells.Length]
+        : new Thing?[cells.Length];
+
+      ThingBuffer4 existingBuffer = default;
       int incomingSlotIdx = -1;
-
-      for (int i = 0; i < existing.Count; i++)
+      if (catalog.TryCopyBucketItems(key, existingBuffer, out int copiedCount))
       {
-        Thing ex = existing[i];
-        if (ex == null || ex.Destroyed || !ex.Spawned || ex.stackCount <= 0)
+        Span<Thing> existingSpan = ((Span<Thing>)existingBuffer)[..copiedCount];
+        for (int i = 0; i < existingSpan.Length; i++)
         {
-          continue;
+          MapExistingStackToSlot(existingSpan[i], incoming, cells, slots, ref incomingSlotIdx);
         }
-
-        int idx = FindCellIndex(cells, ex.Position);
-        if (ReferenceEquals(ex, incoming))
+      }
+      else
+      {
+        IReadOnlyList<Thing> existing = catalog.GetBucketItems(key);
+        for (int i = 0; i < existing.Count; i++)
         {
-          incomingSlotIdx = idx;
-        }
-
-        if (idx >= 0 && slots[idx] == null)
-        {
-          slots[idx] = ex;
+          MapExistingStackToSlot(existing[i], incoming, cells, slots, ref incomingSlotIdx);
         }
       }
 
@@ -337,20 +381,50 @@ namespace ArchoStorage.Core
       return fallbackStandable ?? fallbackWalkable;
     }
 
+    private static void MapExistingStackToSlot(
+      Thing? existing,
+      Thing incoming,
+      ReadOnlySpan<IntVec3> cells,
+      Span<Thing?> slots,
+      ref int incomingSlotIdx)
+    {
+      if (existing == null || existing.Destroyed || !existing.Spawned || existing.stackCount <= 0)
+      {
+        return;
+      }
+
+      int idx = FindCellIndex(cells, existing.Position);
+      if (ReferenceEquals(existing, incoming))
+      {
+        incomingSlotIdx = idx;
+      }
+
+      if (idx >= 0 && slots[idx] == null)
+      {
+        slots[idx] = existing;
+      }
+    }
+
     private static void DistributeLargeStackIntoEmptySlots(
       StorageCatalog<Thing> catalog,
       Thing largeStack,
       ItemGroupKey key,
       bool isPerishable,
-      List<IntVec3> cells,
-      Thing?[] slots,
+      ReadOnlySpan<IntVec3> cells,
+      ReadOnlySpan<Thing?> slots,
       int occupiedSlotIdx,
       Map map)
     {
-      List<int> emptyCellIndices = CollectAvailableSlotIndices(slots, occupiedSlotIdx);
-      if (emptyCellIndices.Count <= 1)
+      IntSlotBuffer4 emptyIndexBuffer = default;
+      Span<int> emptyIndexSpan = slots.Length <= MaxCellsPerBuilding
+        ? emptyIndexBuffer
+        : new int[slots.Length];
+      int emptyCount = CollectAvailableSlotIndices(slots, occupiedSlotIdx, emptyIndexSpan);
+      ReadOnlySpan<int> emptyCellIndices = emptyIndexSpan[..emptyCount];
+
+      if (emptyCellIndices.Length <= 1)
       {
-        IntVec3 dest = emptyCellIndices.Count == 1 ? cells[emptyCellIndices[0]] : cells[0];
+        IntVec3 dest = emptyCellIndices.Length == 1 ? cells[emptyCellIndices[0]] : cells[0];
         MoveThingToCell(largeStack, dest, map);
         HideItemVisualsOnMap(largeStack, map);
         catalog.RegisterPlacedItem(largeStack, key, isPerishable);
@@ -368,7 +442,7 @@ namespace ArchoStorage.Core
         cells,
         emptyCellIndices,
         map,
-        onSplitCreated: chunk => catalog.RegisterPlacedItem(chunk, key, isPerishable));
+        onSplitCreated: (chunk, _) => catalog.RegisterPlacedItem(chunk, key, isPerishable));
 
       HideItemVisualsOnMap(largeStack, map);
       catalog.RegisterPlacedItem(largeStack, key, isPerishable);
@@ -376,39 +450,47 @@ namespace ArchoStorage.Core
 
     private static void SplitOversizedStackAcrossSlots(
       Thing primaryStack,
-      List<IntVec3> cells,
-      List<int> targetSlotIndices,
+      ReadOnlySpan<IntVec3> cells,
+      ReadOnlySpan<int> targetSlotIndices,
       Map map,
-      Action<Thing> onSplitCreated,
+      Action<Thing, int> onSplitCreated,
       bool dirtyMapMesh = true)
     {
-      int[] parts = StorageCatalog<Thing>.ComputeEvenCellCounts(primaryStack.stackCount, targetSlotIndices.Count);
-      for (int i = 1; i < parts.Length; i++)
+      IntSlotBuffer4 partsBuffer = default;
+      Span<int> partsSpan = targetSlotIndices.Length <= MaxCellsPerBuilding
+        ? ((Span<int>)partsBuffer)[..targetSlotIndices.Length]
+        : new int[targetSlotIndices.Length];
+      int partCount = StorageCatalog<Thing>.FillEvenCellCounts(primaryStack.stackCount, partsSpan);
+      for (int i = 1; i < partCount; i++)
       {
-        Thing chunk = primaryStack.SplitOff(parts[i]);
-        GenSpawn.Spawn(chunk, cells[targetSlotIndices[i]], map, Rot4.North, WipeMode.Vanish);
+        int slotIdx = targetSlotIndices[i];
+        Thing chunk = primaryStack.SplitOff(partsSpan[i]);
+        GenSpawn.Spawn(chunk, cells[slotIdx], map, Rot4.North, WipeMode.Vanish);
         HideItemVisualsOnMap(chunk, map, dirtyMapMesh);
-        onSplitCreated(chunk);
+        onSplitCreated(chunk, slotIdx);
       }
     }
 
-    private static List<int> CollectAvailableSlotIndices(Thing?[] slots, int primarySlotIdx)
+    private static int CollectAvailableSlotIndices(
+      ReadOnlySpan<Thing?> slots,
+      int primarySlotIdx,
+      Span<int> destination)
     {
-      var indices = new List<int>(slots.Length);
-      if (primarySlotIdx >= 0)
+      int count = 0;
+      if (primarySlotIdx >= 0 && count < destination.Length)
       {
-        indices.Add(primarySlotIdx);
+        destination[count++] = primarySlotIdx;
       }
 
-      for (int i = 0; i < slots.Length; i++)
+      for (int i = 0; i < slots.Length && count < destination.Length; i++)
       {
         if (i != primarySlotIdx && slots[i] == null)
         {
-          indices.Add(i);
+          destination[count++] = i;
         }
       }
 
-      return indices;
+      return count;
     }
 
     private static void HideItemVisualsOnMap(Thing item, Map map, bool dirtyMapMesh = true)
@@ -437,11 +519,11 @@ namespace ArchoStorage.Core
       GenSpawn.Spawn(item, targetCell, map, Rot4.North, WipeMode.Vanish);
     }
 
-    private static IntVec3 FindLeastCrowdedCell(List<IntVec3> cells, Map map)
+    private static IntVec3 FindLeastCrowdedCell(ReadOnlySpan<IntVec3> cells, Map map)
     {
       IntVec3 best = cells[0];
       int bestCount = int.MaxValue;
-      for (int i = 0; i < cells.Count; i++)
+      for (int i = 0; i < cells.Length; i++)
       {
         int count = map.thingGrid.ThingsListAt(cells[i]).Count;
         if (count < bestCount)
@@ -454,9 +536,9 @@ namespace ArchoStorage.Core
       return best;
     }
 
-    private static int FindCellIndex(List<IntVec3> cells, IntVec3 pos)
+    private static int FindCellIndex(ReadOnlySpan<IntVec3> cells, IntVec3 pos)
     {
-      for (int i = 0; i < cells.Count; i++)
+      for (int i = 0; i < cells.Length; i++)
       {
         if (cells[i] == pos)
         {
@@ -467,7 +549,7 @@ namespace ArchoStorage.Core
       return -1;
     }
 
-    private static int FindFirstNullIndex(Thing?[] slots)
+    private static int FindFirstNullIndex(ReadOnlySpan<Thing?> slots)
     {
       for (int i = 0; i < slots.Length; i++)
       {
@@ -480,7 +562,7 @@ namespace ArchoStorage.Core
       return -1;
     }
 
-    private static int CountNullSlots(Thing?[] slots)
+    private static int CountNullSlots(ReadOnlySpan<Thing?> slots)
     {
       int count = 0;
       for (int i = 0; i < slots.Length; i++)
@@ -494,7 +576,7 @@ namespace ArchoStorage.Core
       return count;
     }
 
-    private static Thing? FindSingleNonNull(Thing?[] slots, out int index)
+    private static Thing? FindSingleNonNull(ReadOnlySpan<Thing?> slots, out int index)
     {
       Thing? found = null;
       index = -1;
@@ -516,7 +598,7 @@ namespace ArchoStorage.Core
       return found;
     }
 
-    private static Thing? FindSmallestStackable(Thing?[] slots, Thing? exclude)
+    private static Thing? FindSmallestStackable(ReadOnlySpan<Thing?> slots, Thing? exclude)
     {
       Thing? best = null;
       int bestCount = int.MaxValue;

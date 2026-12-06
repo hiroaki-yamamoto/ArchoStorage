@@ -75,6 +75,18 @@ namespace ArchoStorage
     /// has been removed from storage.
     /// </summary>
     protected abstract void ExecuteEquip(Thing extracted);
+
+    /// <summary>
+    /// Safely drops <paramref name="extracted"/> near the pawn if equipping failed
+    /// and the pawn is still on a valid map.
+    /// </summary>
+    protected void DropFallback(Thing extracted)
+    {
+      if (pawn.Map != null && !extracted.Destroyed)
+      {
+        GenPlace.TryPlaceThing(extracted, pawn.Position, pawn.Map, ThingPlaceMode.Near);
+      }
+    }
   }
 
   /// <summary>
@@ -89,7 +101,7 @@ namespace ArchoStorage
       {
         if (pawn.apparel == null || !ApparelUtility.HasPartsToWear(pawn, apparel.def))
         {
-          GenPlace.TryPlaceThing(extracted, pawn.Position, pawn.Map, ThingPlaceMode.Near);
+          DropFallback(extracted);
           return;
         }
 
@@ -101,7 +113,7 @@ namespace ArchoStorage
       {
         if (pawn.equipment == null)
         {
-          GenPlace.TryPlaceThing(extracted, pawn.Position, pawn.Map, ThingPlaceMode.Near);
+          DropFallback(extracted);
           return;
         }
 
@@ -115,7 +127,7 @@ namespace ArchoStorage
         return;
       }
 
-      GenPlace.TryPlaceThing(extracted, pawn.Position, pawn.Map, ThingPlaceMode.Near);
+      DropFallback(extracted);
     }
   }
 
@@ -131,10 +143,7 @@ namespace ArchoStorage
       if (extracted is not ThingWithComps weapon
         || !ReflectionSidearmBridge.Instance.TryEquipAsSidearm(pawn, weapon))
       {
-        if (pawn.Map != null)
-        {
-          GenPlace.TryPlaceThing(extracted, pawn.Position, pawn.Map, ThingPlaceMode.Near);
-        }
+        DropFallback(extracted);
       }
     }
   }

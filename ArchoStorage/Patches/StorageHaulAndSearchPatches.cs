@@ -129,11 +129,8 @@ namespace ArchoStorage.Patches
 
         long needed = stackCount > 0 ? stackCount : 1;
         ItemGroupKey key = storage.GetOrCreateItemKey(target.Thing);
-        long available = storage.Catalog.GetAvailableCount(key);
-        if (available < needed && claimant.jobs?.curDriver != null && claimant.CurJob != null)
-        {
-          available += storage.Catalog.GetReservedQuantity(claimant.CurJob.loadID, key);
-        }
+        int? claimantJobId = claimant.jobs?.curDriver != null ? claimant.CurJob?.loadID : null;
+        long available = storage.Catalog.GetAvailableCountForJob(key, claimantJobId);
 
         __result = available >= needed;
         return false;
@@ -253,7 +250,7 @@ namespace ArchoStorage.Patches
         return;
       }
 
-      MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.GetForMap(___map);
+      MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.TryGetExistingForMap(___map);
       if (registry == null || !registry.HasSpawnedBuildings)
       {
         return;
@@ -360,10 +357,10 @@ namespace ArchoStorage.Patches
             {
               storage.Catalog.ReleaseReservation(curJob.loadID);
             }
-            else if (targetThing.Destroyed || !targetThing.Spawned)
+            else if ((targetThing.Destroyed || !targetThing.Spawned) && targetThing.def != null)
             {
               // If the specific target stack was merged or taken while walking, substitute an equivalent live stack nearby.
-              MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.GetForMap(actor.Map);
+              MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.TryGetExistingForMap(actor.Map);
               if (registry != null && registry.HasSpawnedBuildings)
               {
                 ItemGroupKey key = ItemGroupKeyFactory.Create(targetThing);

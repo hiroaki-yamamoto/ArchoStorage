@@ -83,9 +83,11 @@ ArchoStorage/ (mod root)
 │   │   ├── BuildingStatPolicy.cs
 │   │   ├── DynamicStackLimitCoordinator.cs
 │   │   ├── ItemGroupKey.cs
+│   │   ├── MapAccountingCoordinator.cs
 │   │   ├── MultiSelectSwitchEvaluator.cs
 │   │   ├── QuantityResolver.cs
 │   │   ├── RefrigerationController.cs
+│   │   ├── SearchRefreshCoordinator.cs
 │   │   ├── StorageCatalog.cs
 │   │   ├── StoredThingGizmoPolicy.cs
 │   │   └── VirtualReservation.cs
@@ -109,9 +111,11 @@ ArchoStorage/ (mod root)
     ├── BuildingStatPolicyTests.cs
     ├── DynamicStackLimitCoordinatorTests.cs
     ├── ItemGroupKeyTests.cs
+    ├── MapAccountingCoordinatorTests.cs
     ├── MultiSelectSwitchTests.cs
     ├── QuantityResolverTests.cs
     ├── RefrigerationControllerTests.cs
+    ├── SearchRefreshCoordinatorTests.cs
     ├── SidearmDelegateCompilerTests.cs
     ├── StorageCatalogTests.cs
     └── StoredThingGizmoPolicyTests.cs
@@ -200,17 +204,19 @@ To provide unlimited practical storage with full vanilla AI/bill/resource/trade/
    - `VisualAndInteractionPatches` prevents direct player selection (`GenUI.ThingsUnderMouse`, `Selector.SelectableObjectsAt`, `Selector.SelectableObjectsUnderMouse`, `Selector.SelectInternal`).
    - During `Building_ArchoStorage.GetGizmos()`, `StoredThingGizmoPolicy.BeginSuppressScope()` suppresses `SlotGroup.HeldThings` (avoiding $O(N)$ per-item gizmo generation) and filters out `Command_SelectStorage`.
 2. **4-Cell Stack Balancing & Beyond-Limit Merging (`ArchoStorageCellLayout` & `StackLimitPatches`)**:
-   - **Stackable Items (`def.stackLimit > 1`)**: Normalized to at most **one stack per footprint cell per `ItemGroupKey`** (up to 4 live stacks per attribute group). When an oversized stack arrives with empty cell slots available, `StorageCatalog.ComputeEvenCellCounts` distributes it evenly across up to 4 cells. Once all 4 footprint cells hold a stack of that `ItemGroupKey`, incoming items merge into the smallest stack via `TryAbsorbStack(incoming, respectStackLimit: false)` (up to `VirtualMergeCap = 1_000_000_000` in `StorageCatalog`).
+   - **Stackable Items (`def.stackLimit > 1`)**: Normalized to at most **one stack per footprint cell per `ItemGroupKey`** (up to 4 live stacks per attribute group). `ArchoStorageCellLayout` uses stack-allocated `[InlineArray(4)]` buffers (`CellBuffer4`, `ThingSlotBuffer4`, `ThingBuffer4`, `IntSlotBuffer4`), `StorageCatalog.TryCopyBucketItems`, and `StorageCatalog.FillEvenCellCounts` so standard `2x2` ingestion and distribution incur zero heap allocations (falling back to heap buffers only for larger footprints or overflowed buckets). When an oversized stack arrives with empty cell slots available, it is distributed evenly across up to 4 cells. Once all 4 footprint cells hold a stack of that `ItemGroupKey`, incoming items merge into the smallest stack via `TryAbsorbStack(incoming, respectStackLimit: false)` (up to `VirtualMergeCap = 1_000_000_000` in `StorageCatalog`).
    - `ListerMergeables.ShouldBeMergeable` is patched to return `false` for stored items so `WorkGiver_Merge` never loops merging the 4 cell stacks.
    - **Dynamic Stack-Limit Guard (`StackLimitPatches` + `DynamicStackLimitCoordinator<ThingDef>`)**: Temporarily elevates `ThingDef.stackLimit` to `Thing.stackCount` via a thread-safe, reference-counted `Lease` solely during `Thing.PostMapInit`, `ThingWithComps.PostMapInit`, `Thing.SpawnSetup`, and `ThingWithComps.SpawnSetup` for oversized stored items (running before `OskarPotocki.VFECore`, `OskarPotocki.VanillaExpandedFramework`, and `PipeSystem`), restoring the exact original limit on exit so unstored items are unaffected and stored stacks are never truncated on load.
    - **Non-Stackable Items (`def.stackLimit == 1`)**: Placed on the least crowded footprint cell and registered as distinct references in `StorageCatalog` (`List<TItem>` paired with `Dictionary<TItem, int> ItemIndices` and swap-with-last removal for $O(1)$ removal).
-3. **Canonical Indexing & $O(1)$ Cached Aggregates (`StorageCatalog<TItem>`)**:
-   - `StorageCatalog<TItem>` maintains `Dictionary<ItemGroupKey, Bucket>` for $O(1)$ insertion, lookup, and removal, plus `Dictionary<string, HashSet<ItemGroupKey>> _keysByDef` and `HashSet<ItemGroupKey> _perishableKeys`.
-   - `TotalItemCount` (`long`): sum of all stored unit counts, maintained incrementally and synchronized via `SyncBucketFromLiveItems(key)` when external code splits or absorbs stacks (`Thing.SplitOff`, `Thing.TryAbsorbStack` postfixes in `TradeAndCaravanPatches`).
-   - `TotalMarketValue` (`double`): sum of `MarketValue` across all stored items, maintained incrementally for $O(B)$ colony wealth evaluation (where $B$ is the number of `Building_ArchoStorage` buildings).
+3. **Canonical Indexing & Lock-Free $O(1)$ Cached Aggregates (`StorageCatalog<TItem>`)**:
+   - `StorageCatalog<TItem>` maintains `Dictionary<ItemGroupKey, Bucket>` for $O(1)$ insertion, lookup, and removal, a reverse index `Dictionary<TItem, ItemGroupKey> _itemKeys` for $O(1)$ key resolution (`TryGetItemKey`, `RemoveExactItem(item)`, and cross-key re-indexing in `RegisterPlacedItem`), `Dictionary<string, HashSet<ItemGroupKey>> _keysByDef`, and `HashSet<ItemGroupKey> _perishableKeys`.
+   - `TotalItemCount` (`long`), `TotalMarketValue` (`double` via atomic 64-bit IEEE bits), `DistinctGroupCount` (`int`), `PerishableGroupCount` (`int`), `HasActiveReservations` (`bool`), `Version` (`long`), and `StructureVersion` (`long`) are all readable lock-free in $O(1)$ time, maintained incrementally and synchronized via `SyncBucketFromLiveItems(key)` when external code splits or absorbs stacks (`Thing.SplitOff`, `Thing.TryAbsorbStack` postfixes in `TradeAndCaravanPatches`).
+   - Reservation queries and releases (`ReleaseReservation`, `GetReservedQuantity`, `HasReservation`, `ClearAllReservations`) short-circuit lock-free in $O(1)$ when `HasActiveReservations == false`, and `GetAvailableCountForJob(key, jobId)` atomically computes available stock plus a job's own reservation under a single lock.
    - `PerishableBuckets`: tracks only keys containing `CompRottable` or `CompTemperatureDamaged` items so non-perishable items (e.g., 50,000 cloth robes) incur **0 CPU cost** during periodic perishable syncs.
 4. **Thread-Safety & Concurrency Discipline**:
-   - `StorageCatalog`, `RefrigerationController`, `DynamicStackLimitCoordinator`, and `MapComponent_ArchoStorageRegistry` protect structural mutations with synchronization locks and expose lock-free or immutable read snapshots (`_spawnedSnapshot`, `_storageByCell`, `StorageBucketSnapshot<TItem>`), while `StoredThingGizmoPolicy` uses `[ThreadStatic]` nesting depth.
+   - `StorageCatalog`, `RefrigerationController`, `DynamicStackLimitCoordinator`, `MapAccountingCoordinator`, `SearchRefreshCoordinator`, and `MapComponent_ArchoStorageRegistry` protect structural mutations with synchronization locks while exposing lock-free atomic reads or immutable snapshots (`_spawnedSnapshot`, `Volatile`-accessed `_storageByCell`, `RefrigerationController` packed state bitmask + atomic `TrySetSwitchEnabled`, `StorageBucketSnapshot<TItem>`).
+   - `MapComponent_ArchoStorageRegistry.TryGetExistingForMap` serves read-only hot paths without mutating `Map.components` or taking attachment locks.
+   - `Building_ArchoStorage` synchronizes `WealthCountEnabled` via `Interlocked.Exchange` and `_lastRotProcessedTick` via `Volatile`; `StoredThingGizmoPolicy`, `WealthAndResourcePatches` (`WealthCalcScope`), and `TradeAndCaravanPatches` (`_giveSoldThingDepth`) use `[ThreadStatic]` re-entrancy-safe scopes.
 
 ### 3.3.2 `ItemGroupKey` Definition
 
@@ -247,7 +253,7 @@ To provide unlimited practical storage with full vanilla AI/bill/resource/trade/
   - On arrival/drop, `Notify_ReceivedThing` invokes `IngestThing` -> `ArchoStorageCellLayout.PlaceOrMergeOnCells` to organize/merge onto the 4 cells and suppress visuals.
 - **Multiple Pawns Searching & Retrieving Simultaneously (`StorageHaulAndSearchPatches`)**:
   - Because items reside physically on the building's `SlotGroup` cells, vanilla AI (`WorkGiver_DoBill`, `GenClosest`, etc.) finds them automatically.
-  - **Virtual Reservations**: `ReservationManager.CanReserve`, `CanReserveStack`, `Reserve`, `Release`, `ReleaseClaimedBy`, and `ReservedBy` map thing-target reservations inside `Building_ArchoStorage` to `StorageCatalog.TryReserve(job.loadID, pawnId, key, qty)`, preventing single-pawn lockouts on merged stacks and tracking per-job reserved quantities without prematurely moving or splitting items.
+  - **Virtual Reservations**: `ReservationManager.CanReserve` (via atomic `StorageCatalog.GetAvailableCountForJob`), `CanReserveStack`, `Reserve`, `Release`, `ReleaseClaimedBy` (using read-only `TryGetExistingForMap` and lock-free `ReleaseReservation` short-circuit when idle), and `ReservedBy` map thing-target reservations inside `Building_ArchoStorage` to `StorageCatalog.TryReserve(job.loadID, pawnId, key, qty)`, preventing single-pawn lockouts on merged stacks and tracking per-job reserved quantities without prematurely moving or splitting items.
   - **Pickup Toil Wrapping & Stack Substitution**: `Toils_Haul.StartCarryThing`, `Toils_Ingest.PickupIngestible`, `Toils_Tend.PickupMedicine`, and both overloads of `Toils_Haul.TakeToInventory` are postfixed to release the job's `VirtualReservation` on arrival and automatically substitute an equivalent live stack from a nearby `Building_ArchoStorage` if the originally targeted stack was merged or consumed while the pawn was walking.
   - **Trade & Caravan Stack Normalization (`TradeAndCaravanPatches`)**: `Pawn_TraderTracker.GiveSoldThingToTrader` and `TradeShip.GiveSoldThingToTrader` prefixes extract oversized stacks via `ExtractStacksForTrade` (or split chunks) so delivered stacks never exceed `def.stackLimit`.
 
@@ -267,20 +273,21 @@ To provide unlimited practical storage with full vanilla AI/bill/resource/trade/
     - When `IsRefrigerating == false`: Native RimWorld ticks progress rot and temperature damage at the room's ambient temperature. Every `250` ticks (`PerishableTickInterval`), `SyncPerishableBucketsOnMap()` iterates only `PerishableBuckets` to re-index items whose `RotStage`/`RotBucket` changed or remove spoiled/destroyed items.
   - **Stashed Items While Minified (`WealthAndResourcePatches` & `Building_ArchoStorage`)**:
     - `_innerContainer.dontTickContents = true` prevents unspawned ticking; `ThingOwnerUtility.ContentsSuspended` (`true`) and `ThingOwnerUtility.TryGetFixedTemperature` (`-10f` °C) report cryo-stasis while `IsRefrigerating == true`.
-    - On reinstall (`SpawnSetup` with `!respawningAfterLoad`), if `!RefrigerationSwitchEnabled` and `_lastRotProcessedTick > 0`, `ProcessStashedPerishableDelta` advances `CompRottable.RotProgress` using `GenTemperature.RotRateAtTemperature` and ticks `CompTemperatureDamaged.CompTickRare` (up to 24 steps), removing any spoiled/destroyed items.
+    - On reinstall (`SpawnSetup` with `!respawningAfterLoad`), if `!RefrigerationSwitchEnabled` and `_lastRotProcessedTick > 0`, `ProcessStashedPerishableDelta` advances `CompRottable.RotProgress` using `GenTemperature.RotRateAtTemperature` and ticks `CompTemperatureDamaged.CompTickRare` (up to 24 steps), re-indexing any item whose `ItemGroupKey` changed (rot stage, rot bucket, or hit points) and removing any spoiled/destroyed items via reverse-indexed `_catalog.RemoveExactItem(item)`.
 
 ## 3.5 Colony Wealth & Resource Integration
 
 - **Wealth Count Switch (`WealthAndResourcePatches`)**:
   - Default: `ON` (`true`).
   - `WealthWatcher.WealthItemsFilter` prefix returns `false` for `Building_ArchoStorage`, `MinifiedThing` wrapping `Building_ArchoStorage`, and spawned stored items on `Building_ArchoStorage` cells.
-  - `WealthWatcher.CalculateWealthItems` prefix/finalizer + `ListerThings.ThingsInGroup` postfix filters stored cell items out of `ThingRequestGroup.HaulableEver` during wealth recount so per-item `MarketValue` traversal is skipped.
-  - `WealthWatcher.CalculateWealthItems` postfix adds `MapComponent_ArchoStorageRegistry.GetTotalSpawnedTrackedWealth()` (sum of `Catalog.TotalMarketValue` for spawned cores with `WealthCountEnabled == true`) plus `(float)innerStorage.Catalog.TotalMarketValue` for any `MinifiedThing` wrapping `Building_ArchoStorage` with `WealthCountEnabled == true`.
+  - `WealthWatcher.CalculateWealthItems` prefix/finalizer (using re-entrancy-safe `WealthCalcScope` `__state` and read-only `TryGetExistingForMap`) + `ListerThings.ThingsInGroup` postfix filters stored cell items out of `ThingRequestGroup.HaulableEver` during wealth recount so per-item `MarketValue` traversal is skipped.
+  - `WealthWatcher.CalculateWealthItems` postfix adds `MapComponent_ArchoStorageRegistry.GetTotalSpawnedTrackedWealth()` (sum of `Catalog.TotalMarketValue` for spawned cores with `WealthCountEnabled == true`) plus `innerStorage.Catalog.TotalMarketValue` for any `MinifiedThing` wrapping `Building_ArchoStorage` with `WealthCountEnabled == true`, clamping the combined total to `float.MaxValue`.
   - When `WealthCountEnabled == false`, stored items contribute `0` wealth (both when spawned and when minified).
-  - Toggling the switch calls `map.wealthWatcher.ForceRecount(allowDuringInit: false)` when `Current.ProgramState == ProgramState.Playing`.
-- **Resource Counter**:
+  - Toggling the switch calls `map.wealthWatcher.ForceRecount(allowDuringInit: false)` when `Current.ProgramState == ProgramState.Playing` and records the immediate flush in `MapAccountingCoordinator`.
+- **Resource Counter & Debounced Map Accounting (`MapAccountingCoordinator`)**:
   - Because stored items remain physically spawned on `Building_ArchoStorage`'s `SlotGroup` cells while placed on the map, RimWorld's native `ResourceCounter` counts them automatically while spawned and excludes them automatically when uninstalled (`MinifiedThing`).
-  - `Building_ArchoStorage` triggers `map?.resourceCounter?.UpdateResourceCounts()` on `SpawnSetup`, `DeSpawn`, `Destroy`, `IngestThing`, `ExtractItems`, `ExtractStacksForTrade`, and `NotifyInternalThingMutated`.
+  - Immediate lifecycle changes (`SpawnSetup`, `DeSpawn`, `Destroy`) flush both `WealthWatcher` and `ResourceCounter` immediately and invoke `MapComponent_ArchoStorageRegistry.RecordImmediateAccountingFlush`.
+  - High-frequency item mutations (`IngestThing`, `Notify_LostThing`, `ExtractItems`, `ExtractStacksForTrade`, `NotifyMapItemStackMutated`, `NotifyInternalThingMutated`, `SyncPerishableBucketsOnMap`) schedule cooldown-debounced (`DefaultCooldownTicks = 120`) refreshes via `MapAccountingCoordinator`, flushed during `MapComponent_ArchoStorageRegistry.MapComponentTick()`. `MapAccountingCoordinator.ShouldRequestWealthRecount` omits wealth recounts for `TransferOrMutate` when `WealthCountEnabled == true` (moving items between map cells and counted storage preserves colony wealth) and for `PerishedOrDestroyed` when `WealthCountEnabled == false`.
 
 ## 3.6 Command Palette (Gizmos) & Multi-Selection Behavior
 
@@ -312,7 +319,7 @@ When multiple `Building_ArchoStorage` objects are selected simultaneously (`Comm
 
 ## 3.7 Search Window for Stored Items (`Dialog_ArchoStorageSearch`)
 
-Opening via **Check Contents** displays a non-pausing, draggable, resizable RimWorld `Window` (`InitialSize = (880, 640)`, refreshing entries every `30` ticks) containing:
+Opening via **Check Contents** displays a non-pausing, draggable, resizable RimWorld `Window` (`InitialSize = (880, 640)`). Refresh gating is managed by `SearchRefreshCoordinator` combining a `30`-tick minimum game-tick interval (skipping polling while paused) and a `0.5s` minimum real-time throttle (preventing rebuild storms at 3x/4x speed), classifying catalog deltas via `StorageCatalog.Version` and `StructureVersion` into `None`, `CountsOnly` (in-place snapshot updates without re-sorting or re-filtering), or `FullRebuild` (reusing cached `StoredEntry` metadata for unchanged representatives). `StoredEntry` caches display labels, descriptions, search corpus, categories, and formatted quantity text/widths (invalidated only when counts change), and `Dialog_ArchoStorageSearch` caches the quantity notice string and preserves selection in a single `ApplyFilter` pass. The window contains:
 
 1. **Keyword Search**:
    - Text input field with placeholder and `Clear` button.
@@ -365,26 +372,28 @@ Opening via **Check Contents** displays a non-pausing, draggable, resizable RimW
 |---|---|
 | `ArchoStorageMod` | Mod entry point (`Mod`), initializes `ReflectionSidearmBridge` and applies Harmony patches at startup. |
 | `Building_ArchoStorage` | `Building_Storage` subclass (`IThingHolder`, `IThingHolderTickable`, `IThingHolderEvents<Thing>`); coordinates map-cell storage, `_innerContainer` (for Uninstall/legacy migration), `_catalog`, switch states, `ExposeData`, gizmos, `DeSpawn`, and `Destroy`. |
-| `ArchoStorageCellLayout` | Internal static helper managing physical 4-cell placement/balancing, stack merging, map-cell reconciliation, visual cache cleanup, and adjacent drop-cell selection. |
+| `ArchoStorageCellLayout` | Internal static helper managing physical 4-cell placement/balancing (using stack-allocated `[InlineArray(4)]` buffers for zero-allocation `2x2` ingestion), stack merging, map-cell reconciliation, visual cache cleanup, and adjacent drop-cell selection. |
 | `ArchoStorageSelectionUtility` | Shared helper collecting selected `Building_ArchoStorage` instances and evaluating combined selection states without allocations. |
 | `RimWorldItemAdapter` | `IItemAdapter<Thing>` bridging `Thing` stack counts, limits, market values, unlimited merging, and stack splitting to `StorageCatalog<Thing>`. |
-| `ItemGroupKeyFactory` | Extracts `ItemGroupKey` attributes and classifies perishable items (`CompRottable` / `CompTemperatureDamaged`) from `Thing`s. |
+| `ItemGroupKeyFactory` | Extracts `ItemGroupKey` attributes (with a zero-list fast path for 2-ingredient meals) and classifies perishable items (`CompRottable` / `CompTemperatureDamaged`) from `Thing`s. |
 | `Command_ArchoToggle` | Custom `Command_Toggle` implementing mixed-state ("treated as OFF") display and single-shot synchronized bulk toggle across multi-selected cores. |
 | `CompArchoGlower` / `CompProperties_ArchoGlower` | `CompGlower` subclass emitting cyan glow only while the parent core is spawned and actively refrigerating. |
-| `MapComponent_ArchoStorageRegistry` | Per-map registry maintaining an $O(1)$ lock-free `_storageByCell` lookup grid, `_spawnedSnapshot`, `GetTotalSpawnedTrackedWealth()`, and post-load `FinalizeInit()` reconciliation. |
-| `StorageCatalog<TItem>` | Thread-safe, $O(1)$-indexed catalog (`Dictionary<ItemGroupKey, Bucket>` + `ItemIndices` swap-with-last); maintains `TotalItemCount`, `TotalMarketValue`, `PerishableGroupCount`, `VirtualReservation`s, and `ComputeEvenCellCounts`. |
+| `MapComponent_ArchoStorageRegistry` | Per-map registry maintaining a `Volatile`-synchronized $O(1)$ lock-free `_storageByCell` lookup grid, side-effect-free `TryGetExistingForMap`, `_spawnedSnapshot`, `GetTotalSpawnedTrackedWealth()`, debounced `MapAccountingCoordinator` ticking, and post-load `FinalizeInit()` reconciliation. |
+| `StorageCatalog<TItem>` | Thread-safe, $O(1)$-indexed catalog (`Dictionary<ItemGroupKey, Bucket>`, reverse index `_itemKeys`, and `ItemIndices` swap-with-last); exposes lock-free `TotalItemCount`, `TotalMarketValue`, `DistinctGroupCount`, `PerishableGroupCount`, `HasActiveReservations`, `Version`, and `StructureVersion`, atomic `GetAvailableCountForJob`, allocation-free `TryCopyBucketItems` and `FillEvenCellCounts`, and `VirtualReservation` management. |
 | `ItemGroupKey` | Immutable `readonly struct` (`IEquatable<ItemGroupKey>`) with precomputed hash capturing 13 gameplay-relevant item attributes. |
-| `VirtualReservation` | Immutable `readonly struct` tracking `(JobId, PawnId, Key, Quantity)` claims on stored buckets. |
-| `RefrigerationController` | Thread-safe state machine managing fixed `1,200 W` demand and anti-oscillation brownout hysteresis. |
+| `VirtualReservation` | Immutable `readonly struct` (`IEquatable<VirtualReservation>` with `==`/`!=`) tracking `(JobId, PawnId, Key, Quantity)` claims on stored buckets. |
+| `RefrigerationController` | Thread-safe state machine encoding `(_switchEnabled, _isRefrigerating)` in an atomic bitmask for lock-free reads, atomic `TrySetSwitchEnabled`, fixed `1,200 W` demand, and anti-oscillation brownout hysteresis. |
+| `MapAccountingCoordinator` | Thread-safe, lock-free-fast-path debouncer batching `WealthWatcher` and `ResourceCounter` flushes (`DefaultCooldownTicks = 120`) and filtering transfer vs. destruction wealth events. |
+| `SearchRefreshCoordinator` | Thread-safe tick + real-time refresh gate classifying monitored catalog version deltas into `None`, `CountsOnly`, or `FullRebuild`. |
 | `MultiSelectSwitchEvaluator` | Pure domain evaluator for multi-selection combined switch state and next toggle target. |
 | `QuantityResolver` | Pure domain helper for digit sanitization and 1-stack-clamped retrieval quantity resolution. |
 | `BuildingStatPolicy` | Pure domain policy hiding `MaxHitPoints` for HP-less `ArchoStorage` definitions. |
 | `DynamicStackLimitCoordinator<TDef>` | Thread-safe, reference-counted coordinator temporarily elevating `ThingDef.stackLimit` around oversized item lifecycle hooks. |
 | `StoredThingGizmoPolicy` | Thread-local suppression scope policy hiding stored-item `SlotGroup.HeldThings` and `Command_SelectStorage` gizmos during `GetGizmos()`. |
-| `ISidearmBridge` / `ReflectionSidearmBridge` / `SidearmDelegateCompiler` | Soft-dependency adapter and Expression-Tree delegate compiler supporting Simple Sidearms and Simple Sidearms - Reworked with zero compile-time dependency or runtime reflection overhead. |
-| `JobDriver_ArchoStorageEquipBase` / `JobDriver_EquipFromStorage` / `JobDriver_EquipSidearmFromStorage` | Job drivers that reserve 1 unit, walk to storage, extract on arrival, and equip/wear or assign as sidearm. |
-| `Dialog_ArchoStorageSearch` | RimWorld `Window` providing search, category filtering, virtualized list, attribute summary, info card button, quantity input, Retrieve, Equip, and Equip as Sidearm actions. |
-| `ArchoStorage/Patches/*` | Six focused Harmony patch classes: `BuildingStatsPatches`, `StackLimitPatches`, `StorageHaulAndSearchPatches`, `TradeAndCaravanPatches`, `VisualAndInteractionPatches`, and `WealthAndResourcePatches`. |
+| `ISidearmBridge` / `ReflectionSidearmBridge` / `SidearmDelegateCompiler` | Soft-dependency adapter (single-pass startup assembly scan, safe fallback ordering) and Expression-Tree delegate compiler supporting Simple Sidearms and Simple Sidearms - Reworked with zero compile-time dependency or runtime reflection overhead. |
+| `JobDriver_ArchoStorageEquipBase` / `JobDriver_EquipFromStorage` / `JobDriver_EquipSidearmFromStorage` | Job drivers that reserve 1 unit, walk to storage, extract on arrival, equip/wear or assign as sidearm, and fall back via shared null-safe `DropFallback`. |
+| `Dialog_ArchoStorageSearch` | RimWorld `Window` providing search, category filtering, virtualized list with cached row/detail formatting, `SearchRefreshCoordinator`-driven incremental refresh, attribute summary, info card button, quantity input, Retrieve, Equip, and Equip as Sidearm actions. |
+| `ArchoStorage/Patches/*` | Six focused, re-entrancy-safe Harmony patch classes: `BuildingStatsPatches`, `StackLimitPatches`, `StorageHaulAndSearchPatches`, `TradeAndCaravanPatches`, `VisualAndInteractionPatches`, and `WealthAndResourcePatches`. |
 
 ## 4.2 Serialization (`ExposeData`) Schema
 
@@ -404,11 +413,11 @@ On `Scribe.mode == LoadSaveMode.PostLoadInit`:
 
 ## 4.3 Soft-Dependency Detection for Sidearms
 
-`ReflectionSidearmBridge` detects active mods and compiles delegates once at startup (`ReflectionSidearmBridge.Initialize()`):
+`ReflectionSidearmBridge` detects active mods and compiles delegates once at startup (`ReflectionSidearmBridge.Initialize()`), scanning `AppDomain.CurrentDomain.GetAssemblies()` in a single pass:
 - Matches active mods against package IDs `petetimessix.simplesidearms` and `dreadarm.simplesidearms` or loaded assemblies `SimpleSidearms` and `Dreadarm.SimpleSidearms`.
 - Uses `SidearmDelegateCompiler` (Expression Trees) to compile:
   - `Action<Pawn, ThingWithComps>` for `equipSpecificWeapon` / `EquipSidearm` / `TryEquipSidearm` (2-4 parameters).
-  - `Action<Pawn, ThingWithComps>` for `CompSidearmMemory.GetMemoryCompForPawn` + `InformOfAddedSidearm` fallback.
+  - `Action<Pawn, ThingWithComps>` for `CompSidearmMemory.GetMemoryCompForPawn` + `InformOfAddedSidearm` fallback (invoking inventory transfer only when the compiled memory notification delegate is available).
   - `Func<Pawn, ThingWithComps, bool>` for `StatCalculator` / `SidearmsApi.CanCarrySidearm` (`(ThingDef, Pawn, out reason)` or `(Pawn, ThingWithComps)`).
 - If neither mod is active, `IsSidearmModActive` returns `false` and the "Equip as Sidearm" button stays disabled.
 
@@ -418,15 +427,17 @@ On `Scribe.mode == LoadSaveMode.PostLoadInit`:
 
 ## 5.1 Automated Unit Tests (`ArchoStorage.Tests`)
 
-Pure C# domain, policy, and compiler logic is decoupled from RimWorld runtime dependencies and verified via `dotnet test` (`Microsoft.Testing.Platform`, MSTest 4.5.3, CI in `.github/workflows/test.yml`):
+Pure C# domain, policy, and compiler logic is decoupled from RimWorld runtime dependencies and verified via `dotnet test` (`Microsoft.Testing.Platform`, MSTest 4.5.3, CI in `.github/workflows/test.yml`, 66 tests across 11 test classes):
 - `BuildingStatPolicyTests`: Verifies `MaxHitPoints` hiding policy and validates `Buildings_ArchoStorage.xml` attributes (`thingClass`, `useHitPoints = false`, no `MaxHitPoints`/`damageData`, allows `Buildings`, disallows `Plants` and `ArchoStorage_Core`).
 - `DynamicStackLimitCoordinatorTests`: Verifies no-op within limit, elevation/restoration, nested scope depth tracking, and 16-thread concurrency safety.
 - `ItemGroupKeyTests`: Identical items group together; differing stuff, quality, hit points, taint, biocoding, style, color, rot, ingredients, or inner building produce distinct keys.
+- `MapAccountingCoordinatorTests`: Verifies wealth recount event filtering (`TransferOrMutate` vs. `PerishedOrDestroyed`), 120-tick cooldown batching, immediate flush cooldown reset, and concurrent request/flush consistency.
 - `MultiSelectSwitchTests`: Mixed states `[true, false]` evaluate to `false` ("OFF") and toggle all targets to `true`; `[true, true]` evaluates to `true` and toggles all to `false`, including allocation-free generic overloads.
 - `QuantityResolverTests`: Empty/0 resolves to 1 stack (`min(stackLimit, available)`); non-stackable clamps to 1; values above 1 stack clamp properly; `SanitizeNumericInput` fast path and long input handling.
-- `RefrigerationControllerTests`: 0W when switch OFF; fixed 1,200W when ON; brownout suspends refrigeration and prevents oscillation until generation surplus `>= 1200`; despawned/disconnected suspension and concurrency safety.
+- `RefrigerationControllerTests`: 0W when switch OFF; fixed 1,200W when ON; brownout suspends refrigeration and prevents oscillation until generation surplus `>= 1200`; despawned/disconnected suspension, atomic `TrySetSwitchEnabled`, and concurrency safety.
+- `SearchRefreshCoordinatorTests`: Verifies combined game-tick + real-time throttling, `None` / `CountsOnly` / `FullRebuild` classification, clock-rewind handling, and thread safety.
 - `SidearmDelegateCompilerTests`: Verifies Expression-Tree compilation of 2/3/4-arg equip methods, 2/3-arg `CanCarrySidearm` checks, null-safe `CompSidearmMemory` notifications, and thread safety.
-- `StorageCatalogTests`: Stackable virtual merging and clamped extraction, 4-cell `RegisterPlacedItem` + `SyncBucketFromLiveItems`, `ComputeEvenCellCounts`, 50,000 non-stackable insert/remove performance benchmark, `VirtualReservation` clamping/release, `ExtractForTrade`, and concurrent operations.
+- `StorageCatalogTests`: Stackable virtual merging and clamped extraction, 4-cell `RegisterPlacedItem` (including cross-key re-indexing) + `SyncBucketFromLiveItems`, `TryCopyBucketItems`, `ComputeEvenCellCounts` / `FillEvenCellCounts`, reverse `_itemKeys` index, `Version` / `StructureVersion` tracking, 50,000 non-stackable insert/remove performance benchmark, `VirtualReservation` clamping/release/operators, `HasActiveReservations`, atomic `GetAvailableCountForJob`, `ExtractForTrade`, and concurrent operations.
 - `StoredThingGizmoPolicyTests`: Verifies thread-local suppression scope nesting, underflow safety, `SlotGroup.HeldThings` suppression scope, and `Command_SelectStorage` filtering.
 
 ## 5.2 In-Game Integration & Stress Tests

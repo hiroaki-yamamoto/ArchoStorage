@@ -39,6 +39,11 @@ namespace ArchoStorage.UI
 
     private sealed class StoredEntry
     {
+      private long _cachedQtyAvailable = -1L;
+      private long _cachedQtyReserved = -1L;
+      private string _cachedQtyText = string.Empty;
+      private float _cachedQtyWidth = -1f;
+
       public StoredEntry(Building_ArchoStorage owner, StorageBucketSnapshot<Thing> snapshot)
       {
         Owner = owner;
@@ -46,19 +51,21 @@ namespace ArchoStorage.UI
         Thing rep = snapshot.Representative;
         Thing inner = rep.GetInnerIfMinified();
         DisplayLabel = rep.LabelNoCount;
+        DisplayLabelCap = rep.LabelCapNoCount;
+        Description = rep.DescriptionFlavor ?? string.Empty;
         SearchCorpus = string.Concat(
           DisplayLabel, " ",
           inner.def.defName, " ",
           inner.Stuff?.label ?? string.Empty, " ",
-          rep.DescriptionFlavor ?? string.Empty);
-        Categories = (inner.def.thingCategories != null && inner.def.thingCategories.Count > 0)
-          ? inner.def.thingCategories
-          : (IReadOnlyList<ThingCategoryDef>)(rep.def.thingCategories ?? (IReadOnlyList<ThingCategoryDef>)Array.Empty<ThingCategoryDef>());
+          Description);
+        Categories = ResolveCategories(rep, inner);
       }
 
       public Building_ArchoStorage Owner { get; }
       public StorageBucketSnapshot<Thing> Snapshot { get; set; }
       public string DisplayLabel { get; }
+      public string DisplayLabelCap { get; }
+      public string Description { get; }
       public string SearchCorpus { get; }
       public IReadOnlyList<ThingCategoryDef> Categories { get; }
 
@@ -73,6 +80,42 @@ namespace ArchoStorage.UI
         }
 
         return false;
+      }
+
+      public (string Text, float Width) GetQuantityDisplay()
+      {
+        long available = Snapshot.AvailableCount;
+        long reserved = Snapshot.ReservedCount;
+        if (_cachedQtyAvailable != available || _cachedQtyReserved != reserved || _cachedQtyWidth < 0f)
+        {
+          string qtyText = "ArchoStorage_ItemCountFormat".Translate(available.ToString("N0"));
+          if (reserved > 0)
+          {
+            qtyText += "ArchoStorage_ReservedSuffix".Translate(reserved.ToString("N0"));
+          }
+
+          _cachedQtyText = qtyText;
+          _cachedQtyWidth = Mathf.Min(140f, Text.CalcSize(qtyText).x + 12f);
+          _cachedQtyAvailable = available;
+          _cachedQtyReserved = reserved;
+        }
+
+        return (_cachedQtyText, _cachedQtyWidth);
+      }
+
+      private static IReadOnlyList<ThingCategoryDef> ResolveCategories(Thing rep, Thing inner)
+      {
+        if (inner.def.thingCategories != null && inner.def.thingCategories.Count > 0)
+        {
+          return inner.def.thingCategories;
+        }
+
+        if (rep.def.thingCategories != null && rep.def.thingCategories.Count > 0)
+        {
+          return rep.def.thingCategories;
+        }
+
+        return Array.Empty<ThingCategoryDef>();
       }
     }
 
@@ -98,6 +141,8 @@ namespace ArchoStorage.UI
     private double _cachedAttrUnitMarketValue = double.NaN;
     private float _cachedAttrRotPct = -1f;
     private List<KeyValuePair<string, string>>? _cachedAttrRows;
+    private long _cachedQuantityNoticeMax = -1L;
+    private string _cachedQuantityNoticeText = string.Empty;
     private string _quantityInput = string.Empty;
 
     private Vector2 _listScrollPos;
@@ -111,7 +156,12 @@ namespace ArchoStorage.UI
       List<Building_ArchoStorage> buildings,
       ISidearmBridge? sidearmBridge = null)
     {
-      _buildings = buildings ?? throw new ArgumentNullException(nameof(buildings));
+      if (buildings == null)
+      {
+        throw new ArgumentNullException(nameof(buildings));
+      }
+
+      _buildings = new List<Building_ArchoStorage>(buildings);
       _refreshCoordinator = new SearchRefreshCoordinator(_buildings.Count);
       _sourceStatesBuffer = new CatalogSourceState[_buildings.Count];
       _sidearmBridge = sidearmBridge ?? ReflectionSidearmBridge.Instance;
@@ -265,13 +315,7 @@ namespace ArchoStorage.UI
         Rect iconRect = new(rowRect.x + 4f, rowRect.y + 4f, 24f, 24f);
         Widgets.ThingIcon(iconRect, entry.Snapshot.Representative);
 
-        string qtyText = "ArchoStorage_ItemCountFormat".Translate(entry.Snapshot.AvailableCount.ToString("N0"));
-        if (entry.Snapshot.ReservedCount > 0)
-        {
-          qtyText += "ArchoStorage_ReservedSuffix".Translate(entry.Snapshot.ReservedCount.ToString("N0"));
-        }
-
-        float qtyWidth = Mathf.Min(140f, Text.CalcSize(qtyText).x + 12f);
+        (string qtyText, float qtyWidth) = entry.GetQuantityDisplay();
         Rect qtyRect = new(rowRect.xMax - qtyWidth - 6f, rowRect.y, qtyWidth, rowRect.height);
         Rect labelRect = new(iconRect.xMax + 6f, rowRect.y, qtyRect.x - iconRect.xMax - 10f, rowRect.height);
 
@@ -320,7 +364,7 @@ namespace ArchoStorage.UI
       Rect titleRect = new(iconRect.xMax + 8f, headerRect.y, infoBtnRect.x - iconRect.xMax - 12f, headerRect.height);
       Text.Font = GameFont.Medium;
       Text.Anchor = TextAnchor.MiddleLeft;
-      Widgets.LabelEllipses(titleRect, rep.LabelCapNoCount);
+      Widgets.LabelEllipses(titleRect, _selectedEntry.DisplayLabelCap);
       Text.Font = GameFont.Small;
       Text.Anchor = TextAnchor.UpperLeft;
 
@@ -330,8 +374,7 @@ namespace ArchoStorage.UI
       float descHeight = 110f;
       Rect descBox = new(inner.x, curY, inner.width, descHeight);
       Widgets.DrawBoxSolid(descBox, new Color(0.12f, 0.12f, 0.14f, 0.6f));
-      string desc = rep.DescriptionFlavor ?? string.Empty;
-      Widgets.LabelScrollable(descBox.ContractedBy(6f), desc, ref _descScrollPos);
+      Widgets.LabelScrollable(descBox.ContractedBy(6f), _selectedEntry.Description, ref _descScrollPos);
       curY = descBox.yMax + 10f;
 
       // Bottom action controls reserve fixed height
@@ -407,11 +450,17 @@ namespace ArchoStorage.UI
         GUI.enabled = true;
       }
 
+      if (_cachedQuantityNoticeMax != maxOneStack)
+      {
+        _cachedQuantityNoticeMax = maxOneStack;
+        _cachedQuantityNoticeText = "ArchoStorage_QuantityNotice".Translate(maxOneStack.ToString("N0"));
+      }
+
       Rect noticeRect = new(qtyFieldRect.xMax + 10f, rect.y, rect.xMax - qtyFieldRect.xMax - 10f, 30f);
       Text.Font = GameFont.Tiny;
       Text.Anchor = TextAnchor.MiddleLeft;
       GUI.color = new Color(0.8f, 0.85f, 0.9f);
-      Widgets.Label(noticeRect, "ArchoStorage_QuantityNotice".Translate(maxOneStack.ToString("N0")));
+      Widgets.Label(noticeRect, _cachedQuantityNoticeText);
       GUI.color = Color.white;
       Text.Font = GameFont.Small;
       Text.Anchor = TextAnchor.UpperLeft;
@@ -591,7 +640,8 @@ namespace ArchoStorage.UI
       rows.Add(new("ArchoStorage_AttrMass".Translate(), $"{rep.GetStatValue(StatDefOf.Mass):0.##} kg"));
       rows.Add(new("ArchoStorage_AttrStackLimit".Translate(), snap.StackLimit.ToString("N0")));
 
-      if (rep is Apparel ap && ap.WornByCorpse)
+      Apparel? ap = inner as Apparel ?? rep as Apparel;
+      if (ap != null && ap.WornByCorpse)
       {
         rows.Add(new("ArchoStorage_AttrTainted".Translate(), "ArchoStorage_AttrYes".Translate()));
       }
@@ -608,20 +658,20 @@ namespace ArchoStorage.UI
         rows.Add(new("ArchoStorage_AttrRotState".Translate(), $"{rot.Stage} ({rot.RotProgressPct:P0})"));
       }
 
-      if (rep.def.IsIngestible)
+      if (inner.def.IsIngestible)
       {
-        float nutrition = rep.GetStatValue(StatDefOf.Nutrition);
+        float nutrition = inner.GetStatValue(StatDefOf.Nutrition);
         if (nutrition > 0f)
         {
           rows.Add(new("ArchoStorage_AttrNutrition".Translate(), nutrition.ToString("0.##")));
         }
       }
 
-      if (rep.def.IsApparel)
+      if (inner.def.IsApparel)
       {
-        float sharp = rep.GetStatValue(StatDefOf.ArmorRating_Sharp);
-        float blunt = rep.GetStatValue(StatDefOf.ArmorRating_Blunt);
-        float heat = rep.GetStatValue(StatDefOf.ArmorRating_Heat);
+        float sharp = inner.GetStatValue(StatDefOf.ArmorRating_Sharp);
+        float blunt = inner.GetStatValue(StatDefOf.ArmorRating_Blunt);
+        float heat = inner.GetStatValue(StatDefOf.ArmorRating_Heat);
         rows.Add(new("ArchoStorage_AttrArmor".Translate(), $"{sharp:P0} / {blunt:P0} / {heat:P0}"));
       }
 
@@ -833,6 +883,10 @@ namespace ArchoStorage.UI
       string kw = _searchKeyword.Trim();
       bool hasKw = kw.Length > 0;
 
+      Building_ArchoStorage? targetOwner = preferredOwner ?? _selectedEntry?.Owner;
+      ItemGroupKey? targetKey = preferredKey ?? _selectedEntry?.Snapshot.Key;
+      StoredEntry? matchedSelection = null;
+
       for (int i = 0; i < _allEntries.Count; i++)
       {
         StoredEntry entry = _allEntries[i];
@@ -847,33 +901,17 @@ namespace ArchoStorage.UI
         }
 
         _filteredEntries.Add(entry);
-      }
-
-      if (preferredKey.HasValue && preferredOwner != null)
-      {
-        _selectedEntry = FindEntry(_filteredEntries, preferredOwner, preferredKey.Value);
-      }
-      else if (_selectedEntry != null)
-      {
-        _selectedEntry = FindEntry(_filteredEntries, _selectedEntry.Owner, _selectedEntry.Snapshot.Key);
-      }
-    }
-
-    private static StoredEntry? FindEntry(
-      List<StoredEntry> entries,
-      Building_ArchoStorage owner,
-      ItemGroupKey key)
-    {
-      for (int i = 0; i < entries.Count; i++)
-      {
-        StoredEntry candidate = entries[i];
-        if (ReferenceEquals(candidate.Owner, owner) && candidate.Snapshot.Key.Equals(key))
+        if (matchedSelection == null
+          && targetKey.HasValue
+          && targetOwner != null
+          && ReferenceEquals(entry.Owner, targetOwner)
+          && entry.Snapshot.Key.Equals(targetKey.Value))
         {
-          return candidate;
+          matchedSelection = entry;
         }
       }
 
-      return null;
+      _selectedEntry = matchedSelection;
     }
   }
 }

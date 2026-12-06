@@ -132,6 +132,25 @@ namespace ArchoStorage.Core
         return ingredients[0]?.defName;
       }
 
+      if (ingredients.Count == 2)
+      {
+        string? first = ingredients[0]?.defName;
+        string? second = ingredients[1]?.defName;
+        if (first == null)
+        {
+          return second;
+        }
+
+        if (second == null)
+        {
+          return first;
+        }
+
+        return string.CompareOrdinal(first, second) <= 0
+          ? string.Concat(first, ",", second)
+          : string.Concat(second, ",", first);
+      }
+
       var names = new List<string>(ingredients.Count);
       for (int i = 0; i < ingredients.Count; i++)
       {
