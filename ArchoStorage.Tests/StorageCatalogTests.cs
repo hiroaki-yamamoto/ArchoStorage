@@ -729,5 +729,52 @@ namespace ArchoStorage.Tests
       Assert.IsFalse(r1 == r3);
       Assert.AreEqual(r1.GetHashCode(), r2.GetHashCode());
     }
+
+    [TestMethod]
+    public void GetReservableStackCountForJob_IncludesOwnReservationAndClampsToTargetStack()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var key = new ItemGroupKey("RL_Saviour", hitPoints: 959);
+      // Two cell stacks (1 + 1 = 2 total); job 10 reserves 2 (or 1 on stack1) leaving 0 unreserved.
+      var stack1 = new FakeItem("RL_Saviour", 1, 75, 100.0);
+      var stack2 = new FakeItem("RL_Saviour", 1, 75, 100.0);
+      catalog.RegisterPlacedItem(stack1, key, isPerishable: false);
+      catalog.RegisterPlacedItem(stack2, key, isPerishable: false);
+
+      // Before reservation: clamped to physical target stackCount (1), even though bucket has 2.
+      Assert.AreEqual(1, catalog.GetReservableStackCountForJob(key, jobId: 10, targetStackCount: stack1.StackCount));
+
+      // Simulate TendPatient.TryMakePreToilReservations reserving all remaining units.
+      Assert.IsTrue(catalog.TryReserve(10, "Pawn_Missy", key, 2));
+      Assert.AreEqual(0L, catalog.GetAvailableCount(key));
+
+      // Simulate Toils_Tend.ReserveMedicine re-querying CanReserveStack for the same job 10:
+      // must still see its own reservation (clamped to target stackCount), while other/null jobs see 0.
+      Assert.AreEqual(1, catalog.GetReservableStackCountForJob(key, jobId: 10, targetStackCount: stack1.StackCount));
+      Assert.AreEqual(0, catalog.GetReservableStackCountForJob(key, jobId: 99, targetStackCount: stack1.StackCount));
+      Assert.AreEqual(0, catalog.GetReservableStackCountForJob(key, jobId: null, targetStackCount: stack1.StackCount));
+      Assert.AreEqual(0, catalog.GetReservableStackCountForJob(key, jobId: 10, targetStackCount: 0));
+      Assert.AreEqual(0, catalog.GetReservableStackCountForJob(key, jobId: 10, targetStackCount: -1));
+
+      // Re-reserving the same or smaller amount for job 10 succeeds idempotently.
+      Assert.IsTrue(catalog.TryReserve(10, "Pawn_Missy", key, 1));
+    }
+
+    [TestMethod]
+    public void GetReservableStackCountForJob_RespectsOtherJobsReservationsOnSingleOversizedStack()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var key = new ItemGroupKey("MedicineIndustrial");
+      var stack = new FakeItem("MedicineIndustrial", 10, 25, 18.0);
+      catalog.RegisterPlacedItem(stack, key, isPerishable: false);
+
+      Assert.IsTrue(catalog.TryReserve(101, "Pawn_1", key, 7));
+      Assert.IsTrue(catalog.TryReserve(102, "Pawn_2", key, 3));
+
+      // Remaining unreserved is 0; each job sees only its own reserved portion.
+      Assert.AreEqual(7, catalog.GetReservableStackCountForJob(key, jobId: 101, targetStackCount: stack.StackCount));
+      Assert.AreEqual(3, catalog.GetReservableStackCountForJob(key, jobId: 102, targetStackCount: stack.StackCount));
+      Assert.AreEqual(0, catalog.GetReservableStackCountForJob(key, jobId: 103, targetStackCount: stack.StackCount));
+    }
   }
 }

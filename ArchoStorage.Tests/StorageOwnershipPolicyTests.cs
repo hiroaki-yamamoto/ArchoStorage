@@ -87,6 +87,8 @@ namespace ArchoStorage.Tests
         FindModFile("ArchoStorage", "Patches", "StorageHaulAndSearchPatches.cs"));
       Assert.IsTrue(patchesSource.Contains("TryGetInnerInteractableThingOwner", StringComparison.Ordinal));
       Assert.IsTrue(patchesSource.Contains("ShouldSuppressInteractableThingOwner", StringComparison.Ordinal));
+      Assert.IsTrue(patchesSource.Contains("GetReservableStackCountForJob", StringComparison.Ordinal));
+      Assert.IsFalse(patchesSource.Contains("Catalog.GetAvailableCount(", StringComparison.Ordinal));
     }
 
     private static string FindModFile(params string[] pathSegments)

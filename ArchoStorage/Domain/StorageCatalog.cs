@@ -533,6 +533,32 @@ namespace ArchoStorage.Domain
     }
 
     /// <summary>
+    /// Returns the number of units in a physical stack of size <paramref name="targetStackCount"/>
+    /// that can be reserved by <paramref name="jobId"/> for <paramref name="key"/>, treating
+    /// <paramref name="jobId"/>'s own existing reservation as available and clamping to <paramref name="targetStackCount"/>.
+    /// </summary>
+    /// <param name="key">Target group key.</param>
+    /// <param name="jobId">Optional job load ID whose existing reservation should be treated as available to itself.</param>
+    /// <param name="targetStackCount">Physical stack count of the targeted item stack.</param>
+    /// <returns>Reservable stack count in <c>[0, targetStackCount]</c>.</returns>
+    public int GetReservableStackCountForJob(ItemGroupKey key, int? jobId, int targetStackCount)
+    {
+      if (targetStackCount <= 0)
+      {
+        return 0;
+      }
+
+      long available = GetAvailableCountForJob(key, jobId);
+      if (available <= 0)
+      {
+        return 0;
+      }
+
+      long clamped = Math.Min(available, targetStackCount);
+      return clamped > int.MaxValue ? int.MaxValue : (int)clamped;
+    }
+
+    /// <summary>
     /// Returns the quantity currently reserved by <paramref name="jobId"/> for <paramref name="key"/>.
     /// </summary>
     public long GetReservedQuantity(int jobId, ItemGroupKey key)

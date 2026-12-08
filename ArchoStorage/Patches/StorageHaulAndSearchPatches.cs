@@ -145,8 +145,7 @@ namespace ArchoStorage.Patches
 
         long needed = stackCount > 0 ? stackCount : 1;
         ItemGroupKey key = storage.GetOrCreateItemKey(target.Thing);
-        int? claimantJobId = claimant.jobs?.curDriver != null ? claimant.CurJob?.loadID : null;
-        long available = storage.Catalog.GetAvailableCountForJob(key, claimantJobId);
+        long available = storage.Catalog.GetAvailableCountForJob(key, GetClaimantJobId(claimant));
 
         __result = available >= needed;
         return false;
@@ -166,7 +165,8 @@ namespace ArchoStorage.Patches
 
     /// <summary>
     /// Reports unreserved stored stack count for <see cref="ReservationManager.CanReserveStack"/>
-    /// when targeting an item inside <see cref="Building_ArchoStorage"/>.
+    /// when targeting an item inside <see cref="Building_ArchoStorage"/>, treating the querying
+    /// claimant's active job reservation as available to itself (matching vanilla semantics).
     /// </summary>
     [HarmonyPatch(typeof(ReservationManager), nameof(ReservationManager.CanReserveStack))]
     [HarmonyPrefix]
@@ -186,12 +186,20 @@ namespace ArchoStorage.Patches
           return false;
         }
 
-        long available = storage.Catalog.GetAvailableCount(storage.GetOrCreateItemKey(target.Thing));
-        __result = available > int.MaxValue ? int.MaxValue : (int)available;
+        ItemGroupKey key = storage.GetOrCreateItemKey(target.Thing);
+        __result = storage.Catalog.GetReservableStackCountForJob(
+          key,
+          GetClaimantJobId(claimant),
+          target.Thing.stackCount);
         return false;
       }
 
       return true;
+    }
+
+    private static int? GetClaimantJobId(Pawn claimant)
+    {
+      return claimant.jobs?.curDriver != null ? claimant.CurJob?.loadID : null;
     }
 
     /// <summary>
