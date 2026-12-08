@@ -57,6 +57,28 @@ namespace ArchoStorage.Tests
     }
 
     [TestMethod]
+    public void ShouldForwardReservationReleaseToVanilla_SkipsVanillaOnlyForVirtualOrCellTargetsWithoutVanillaEntry()
+    {
+      // Managed target without a vanilla reservation (e.g., PickupMedicine after virtual reserve / WrapPickupToil)
+      Assert.IsFalse(StorageOwnershipPolicy.ShouldForwardReservationReleaseToVanilla(
+        hasVanillaReservation: false,
+        isArchoStorageManagedTarget: true));
+
+      // Managed target that also has a real vanilla reservation must still forward so vanilla cleans up
+      Assert.IsTrue(StorageOwnershipPolicy.ShouldForwardReservationReleaseToVanilla(
+        hasVanillaReservation: true,
+        isArchoStorageManagedTarget: true));
+
+      // Unrelated target continues to vanilla regardless
+      Assert.IsTrue(StorageOwnershipPolicy.ShouldForwardReservationReleaseToVanilla(
+        hasVanillaReservation: false,
+        isArchoStorageManagedTarget: false));
+      Assert.IsTrue(StorageOwnershipPolicy.ShouldForwardReservationReleaseToVanilla(
+        hasVanillaReservation: true,
+        isArchoStorageManagedTarget: false));
+    }
+
+    [TestMethod]
     public void BuildingDefXml_IsMinifiableForUninstallAndReinstall()
     {
       string xmlPath = FindModFile(
@@ -88,6 +110,8 @@ namespace ArchoStorage.Tests
       Assert.IsTrue(patchesSource.Contains("TryGetInnerInteractableThingOwner", StringComparison.Ordinal));
       Assert.IsTrue(patchesSource.Contains("ShouldSuppressInteractableThingOwner", StringComparison.Ordinal));
       Assert.IsTrue(patchesSource.Contains("GetReservableStackCountForJob", StringComparison.Ordinal));
+      Assert.IsTrue(patchesSource.Contains("Release_Prefix", StringComparison.Ordinal));
+      Assert.IsTrue(patchesSource.Contains("ShouldForwardReservationReleaseToVanilla", StringComparison.Ordinal));
       Assert.IsFalse(patchesSource.Contains("Catalog.GetAvailableCount(", StringComparison.Ordinal));
     }
 

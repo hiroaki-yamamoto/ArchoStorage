@@ -41,5 +41,25 @@ namespace ArchoStorage.Domain
     {
       return isArchoStorageBuilding;
     }
+
+    /// <summary>
+    /// Returns <c>true</c> if <c>ReservationManager.Release</c> should continue to
+    /// vanilla release logic, or <c>false</c> when the release targets an
+    /// ArchoStorage-managed item or cell without a matching vanilla reservation
+    /// (preventing spurious "wasn't reserved" errors from unconditional callers).
+    /// </summary>
+    /// <param name="hasVanillaReservation">
+    /// True if vanilla <c>ReservationManager</c> holds a matching reservation entry.
+    /// </param>
+    /// <param name="isArchoStorageManagedTarget">
+    /// True if the target belongs to an ArchoStorage core (stored item, footprint cell,
+    /// or a virtual reservation released from an ArchoStorage catalog for the job).
+    /// </param>
+    public static bool ShouldForwardReservationReleaseToVanilla(
+      bool hasVanillaReservation,
+      bool isArchoStorageManagedTarget)
+    {
+      return hasVanillaReservation || !isArchoStorageManagedTarget;
+    }
   }
 }

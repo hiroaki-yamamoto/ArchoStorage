@@ -246,19 +246,66 @@ namespace ArchoStorage.Patches
     }
 
     /// <summary>
-    /// Releases virtual reservations when a reservation on a stored item is released.
+    /// Releases virtual reservations when <see cref="ReservationManager.Release"/> is called
+    /// for an item or cell managed by <see cref="Building_ArchoStorage"/>, and skips vanilla
+    /// release when no matching vanilla reservation exists so unconditional callers (such as
+    /// <see cref="Toils_Tend.PickupMedicine"/> or <see cref="Toils_Reserve.Release"/>) do not
+    /// log false "wasn't reserved" errors.
     /// </summary>
     [HarmonyPatch(typeof(ReservationManager), nameof(ReservationManager.Release))]
-    [HarmonyPostfix]
-    public static void Release_Postfix(Map ___map, LocalTargetInfo target, Job job)
+    [HarmonyPrefix]
+    public static bool Release_Prefix(
+      Map ___map,
+      List<ReservationManager.Reservation>? ___reservations,
+      LocalTargetInfo target,
+      Pawn claimant,
+      Job? job)
     {
-      if (job != null
-        && target.HasThing
-        && MapComponent_ArchoStorageRegistry.TryGetOwningStorage(target.Thing, ___map, out Building_ArchoStorage? storage)
-        && storage != null)
+      if (target.HasThing)
       {
-        storage.Catalog.ReleaseReservation(job.loadID);
+        if (MapComponent_ArchoStorageRegistry.TryGetOwningStorage(target.Thing, ___map, out Building_ArchoStorage? storage)
+          && storage != null)
+        {
+          if (job != null)
+          {
+            storage.Catalog.ReleaseReservation(job.loadID);
+          }
+
+          return StorageOwnershipPolicy.ShouldForwardReservationReleaseToVanilla(
+            HasVanillaReservation(___reservations, target, claimant, job),
+            isArchoStorageManagedTarget: true);
+        }
+
+        if (job != null && ___map != null)
+        {
+          MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.TryGetExistingForMap(___map);
+          if (registry != null && AnyStorageHasActiveReservations(registry))
+          {
+            if (HasVanillaReservation(___reservations, target, claimant, job))
+            {
+              return true;
+            }
+
+            long released = ReleaseReservationAcrossBuildings(registry, job.loadID);
+            return StorageOwnershipPolicy.ShouldForwardReservationReleaseToVanilla(
+              hasVanillaReservation: false,
+              isArchoStorageManagedTarget: released > 0);
+          }
+        }
+
+        return true;
       }
+
+      if (target.Cell.IsValid
+        && ___map != null
+        && MapComponent_ArchoStorageRegistry.TryGetStorageAt(___map, target.Cell) != null)
+      {
+        return StorageOwnershipPolicy.ShouldForwardReservationReleaseToVanilla(
+          HasVanillaReservation(___reservations, target, claimant, job),
+          isArchoStorageManagedTarget: true);
+      }
+
+      return true;
     }
 
     /// <summary>
@@ -275,20 +322,74 @@ namespace ArchoStorage.Patches
       }
 
       MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.TryGetExistingForMap(___map);
-      if (registry == null || !registry.HasSpawnedBuildings)
+      if (registry != null)
       {
-        return;
+        ReleaseReservationAcrossBuildings(registry, job.loadID);
+      }
+    }
+
+    private static bool HasVanillaReservation(
+      List<ReservationManager.Reservation>? reservations,
+      LocalTargetInfo target,
+      Pawn? claimant,
+      Job? job)
+    {
+      if (reservations == null || reservations.Count == 0)
+      {
+        return false;
+      }
+
+      for (int i = 0; i < reservations.Count; i++)
+      {
+        ReservationManager.Reservation r = reservations[i];
+        if (r != null && r.Target == target && r.Claimant == claimant && r.Job == job)
+        {
+          return true;
+        }
+      }
+
+      return false;
+    }
+
+    private static bool AnyStorageHasActiveReservations(MapComponent_ArchoStorageRegistry registry)
+    {
+      if (!registry.HasSpawnedBuildings)
+      {
+        return false;
       }
 
       IReadOnlyList<Building_ArchoStorage> buildings = registry.GetSpawnedBuildingsSnapshot();
       for (int i = 0; i < buildings.Count; i++)
       {
         Building_ArchoStorage b = buildings[i];
-        if (b != null && b.Spawned && !b.Destroyed)
+        if (b != null && b.Spawned && !b.Destroyed && b.Catalog.HasActiveReservations)
         {
-          b.Catalog.ReleaseReservation(job.loadID);
+          return true;
         }
       }
+
+      return false;
+    }
+
+    private static long ReleaseReservationAcrossBuildings(MapComponent_ArchoStorageRegistry registry, int jobId)
+    {
+      if (!registry.HasSpawnedBuildings)
+      {
+        return 0L;
+      }
+
+      long totalReleased = 0L;
+      IReadOnlyList<Building_ArchoStorage> buildings = registry.GetSpawnedBuildingsSnapshot();
+      for (int i = 0; i < buildings.Count; i++)
+      {
+        Building_ArchoStorage b = buildings[i];
+        if (b != null && b.Spawned && !b.Destroyed)
+        {
+          totalReleased += b.Catalog.ReleaseReservation(jobId);
+        }
+      }
+
+      return totalReleased;
     }
 
     /// <summary>
