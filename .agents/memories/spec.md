@@ -80,6 +80,7 @@ ArchoStorage/ (mod root)
 │   │   ├── MapComponent_ArchoStorageRegistry.cs
 │   │   └── RimWorldItemAdapter.cs
 │   ├── Domain/
+│   │   ├── BookAttributeSignatureBuilder.cs
 │   │   ├── BuildingStatPolicy.cs
 │   │   ├── DynamicStackLimitCoordinator.cs
 │   │   ├── ItemGroupKey.cs
@@ -89,6 +90,7 @@ ArchoStorage/ (mod root)
 │   │   ├── RefrigerationController.cs
 │   │   ├── SearchRefreshCoordinator.cs
 │   │   ├── StorageCatalog.cs
+│   │   ├── StorageOwnershipPolicy.cs
 │   │   ├── StoredThingGizmoPolicy.cs
 │   │   └── VirtualReservation.cs
 │   ├── Integration/
@@ -108,6 +110,7 @@ ArchoStorage/ (mod root)
 │       └── Dialog_ArchoStorageSearch.cs
 └── ArchoStorage.Tests/
     ├── ArchoStorage.Tests.csproj
+    ├── BookAttributeSignatureBuilderTests.cs
     ├── BuildingStatPolicyTests.cs
     ├── DynamicStackLimitCoordinatorTests.cs
     ├── ItemGroupKeyTests.cs
@@ -118,7 +121,9 @@ ArchoStorage/ (mod root)
     ├── SearchRefreshCoordinatorTests.cs
     ├── SidearmDelegateCompilerTests.cs
     ├── StorageCatalogTests.cs
-    └── StoredThingGizmoPolicyTests.cs
+    ├── StorageOwnershipPolicyTests.cs
+    ├── StoredThingGizmoPolicyTests.cs
+    └── TestFileLocator.cs
 ```
 
 ---
@@ -209,14 +214,14 @@ To provide unlimited practical storage with full vanilla AI/bill/resource/trade/
    - **Dynamic Stack-Limit Guard (`StackLimitPatches` + `DynamicStackLimitCoordinator<ThingDef>`)**: Temporarily elevates `ThingDef.stackLimit` to `Thing.stackCount` via a thread-safe, reference-counted `Lease` solely during `Thing.PostMapInit`, `ThingWithComps.PostMapInit`, `Thing.SpawnSetup`, and `ThingWithComps.SpawnSetup` for oversized stored items (running before `OskarPotocki.VFECore`, `OskarPotocki.VanillaExpandedFramework`, and `PipeSystem`), restoring the exact original limit on exit so unstored items are unaffected and stored stacks are never truncated on load.
    - **Non-Stackable Items (`def.stackLimit == 1`)**: Placed on the least crowded footprint cell and registered as distinct references in `StorageCatalog` (`List<TItem>` paired with `Dictionary<TItem, int> ItemIndices` and swap-with-last removal for $O(1)$ removal).
 3. **Canonical Indexing & Lock-Free $O(1)$ Cached Aggregates (`StorageCatalog<TItem>`)**:
-   - `StorageCatalog<TItem>` maintains `Dictionary<ItemGroupKey, Bucket>` for $O(1)$ insertion, lookup, and removal, a reverse index `Dictionary<TItem, ItemGroupKey> _itemKeys` for $O(1)$ key resolution (`TryGetItemKey`, `RemoveExactItem(item)`, and cross-key re-indexing in `RegisterPlacedItem`), `Dictionary<string, HashSet<ItemGroupKey>> _keysByDef`, and `HashSet<ItemGroupKey> _perishableKeys`.
-   - `TotalItemCount` (`long`), `TotalMarketValue` (`double` via atomic 64-bit IEEE bits), `DistinctGroupCount` (`int`), `PerishableGroupCount` (`int`), `HasActiveReservations` (`bool`), `Version` (`long`), and `StructureVersion` (`long`) are all readable lock-free in $O(1)$ time, maintained incrementally and synchronized via `SyncBucketFromLiveItems(key)` when external code splits or absorbs stacks (`Thing.SplitOff`, `Thing.TryAbsorbStack` postfixes in `TradeAndCaravanPatches`).
-   - Reservation queries and releases (`ReleaseReservation`, `GetReservedQuantity`, `HasReservation`, `ClearAllReservations`) short-circuit lock-free in $O(1)$ when `HasActiveReservations == false`, and `GetAvailableCountForJob(key, jobId)` atomically computes available stock plus a job's own reservation under a single lock.
+   - `StorageCatalog<TItem>` maintains `Dictionary<ItemGroupKey, Bucket>` for $O(1)$ insertion, lookup, and removal, a reverse index `Dictionary<TItem, ItemGroupKey> _itemKeys` for $O(1)$ key resolution (`TryGetItemKey`, `RemoveExactItem(item)`, and atomic cross-key re-indexing via `TryReindexItem` / `RegisterPlacedItem`), `Dictionary<string, HashSet<ItemGroupKey>> _keysByDef`, and `HashSet<ItemGroupKey> _perishableKeys`. Each `Bucket` lazily allocates its `ReservedJobIds` set only when a reservation is placed on that bucket, avoiding unused `HashSet<int>` allocations across thousands of unreserved groups.
+   - `TotalItemCount` (`long`), `TotalMarketValue` (`double` via atomic 64-bit IEEE bits), `DistinctGroupCount` (`int`), `PerishableGroupCount` (`int`), `HasActiveReservations` (`bool`), `Version` (`long`), and `StructureVersion` (`long`) are all readable lock-free in $O(1)$ time, maintained incrementally (with `TryReindexItem` creating the destination bucket before removing from the source bucket so concurrent lock-free readers never observe transient zero dips) and synchronized via `SyncBucketFromLiveItems(key)` when external code splits or absorbs stacks (`Thing.SplitOff`, `Thing.TryAbsorbStack` postfixes in `TradeAndCaravanPatches`).
+   - Reservation queries and releases (`ReleaseReservation`, `GetReservedQuantity`, `HasReservation`, `ClearAllReservations`) short-circuit lock-free in $O(1)$ when `HasActiveReservations == false`; `GetAvailableCountForJob(key, jobId)` atomically computes available stock plus a job's own reservation under a single lock, and `GetReservableStackCountForJob(key, jobId, targetStackCount)` clamps that count to the targeted physical stack size.
    - `PerishableBuckets`: tracks only keys containing `CompRottable` or `CompTemperatureDamaged` items so non-perishable items (e.g., 50,000 cloth robes) incur **0 CPU cost** during periodic perishable syncs.
 4. **Thread-Safety & Concurrency Discipline**:
    - `StorageCatalog`, `RefrigerationController`, `DynamicStackLimitCoordinator`, `MapAccountingCoordinator`, `SearchRefreshCoordinator`, and `MapComponent_ArchoStorageRegistry` protect structural mutations with synchronization locks while exposing lock-free atomic reads or immutable snapshots (`_spawnedSnapshot`, `Volatile`-accessed `_storageByCell`, `RefrigerationController` packed state bitmask + atomic `TrySetSwitchEnabled`, `StorageBucketSnapshot<TItem>`).
-   - `MapComponent_ArchoStorageRegistry.TryGetExistingForMap` serves read-only hot paths without mutating `Map.components` or taking attachment locks.
-   - `Building_ArchoStorage` synchronizes `WealthCountEnabled` via `Interlocked.Exchange` and `_lastRotProcessedTick` via `Volatile`; `StoredThingGizmoPolicy` and `TradeAndCaravanPatches` (`_giveSoldThingDepth`) use `[ThreadStatic]` re-entrancy-safe scopes.
+   - `MapComponent_ArchoStorageRegistry.TryGetExistingForMap` serves read-only hot paths lock-free in $O(1)$ via `ConditionalWeakTable` cache hits without mutating `Map.components`, synchronizing only on cache misses under `MapAttachLock`.
+   - `Building_ArchoStorage` synchronizes `WealthCountEnabled` via `Interlocked.Exchange`, `_lastRotProcessedTick` via `Volatile`, and graphic/icon loading via a double-checked `_assetsLoaded` release-acquire flag; `StoredThingGizmoPolicy` and `TradeAndCaravanPatches` (`_giveSoldThingDepth`) use `[ThreadStatic]` re-entrancy-safe scopes.
 
 ### 3.3.2 `ItemGroupKey` Definition
 
@@ -232,7 +237,7 @@ To provide unlimited practical storage with full vanilla AI/bill/resource/trade/
 - `RotStage` (`int`) & `RotBucket` (`int`: `Mathf.Clamp((int)(RotProgressPct * 20f), 0, 20)`, 5% quantization)
 - `IngredientsSignature` (`string?`: sorted comma-separated ingredient `defName`s from `CompIngredients`)
 - `InnerThingDefName` (`string?`: inner `defName` when wrapped, e.g., `MinifiedThing`)
-- `BookAttributesSignature` (`string?`: canonical length-prefixed signature from `BookAttributeSignatureBuilder` capturing `Book` title, flavor description, mental break chance/intensity, joy factor, and `CompReadable` / `BookOutcomeDoer` outcomes such as skill XP, research projects, quests, and modded doer benefits; `null` with zero allocations for non-book items)
+- `BookAttributesSignature` (`string?`: canonical length-prefixed signature from `BookAttributeSignatureBuilder` capturing `Book` title, flavor description, mental break chance/intensity, joy factor, and `CompReadable` / `BookOutcomeDoer` outcomes such as skill XP, research projects, quests, and modded doer benefits; reads RimWorld's non-public doer fields via .NET 10 `[UnsafeAccessor]` with zero reflection or boxing—falling back to `GetBenefitsString()` on `MissingFieldException`—and returns `null` with zero allocations for non-book items)
 
 ### 3.3.3 Complexity Summary
 
@@ -250,12 +255,13 @@ To provide unlimited practical storage with full vanilla AI/bill/resource/trade/
 
 - **Multiple Pawns Storing Simultaneously (`StorageHaulAndSearchPatches`)**:
   - `Building_Storage.SpaceRemainingFor`, `GridsUtility.GetItemStackSpaceLeftFor`, `Building_Storage.Accepts`, and `StoreUtility.NoStorageBlockersIn` allow multiple haulers to reserve and haul items to `Building_ArchoStorage` cells concurrently without single-stack or single-cell occupancy blocks.
+  - `ThingOwnerUtility.TryGetInnerInteractableThingOwner` postfix (via `StorageOwnershipPolicy.ShouldSuppressInteractableThingOwner`) returns `null` for `Building_ArchoStorage` so RimWorld's container-hauling and reinstall pipelines treat it as a cell-based `Building_Storage` rather than an interactable drop-in container.
   - `ReservationManager.CanReserve` and `ReservationManager.Reserve` allow cell-target reservations on `Building_ArchoStorage` cells without locking out other haulers.
   - On arrival/drop, `Notify_ReceivedThing` invokes `IngestThing` -> `ArchoStorageCellLayout.PlaceOrMergeOnCells` to organize/merge onto the 4 cells and suppress visuals.
 - **Multiple Pawns Searching & Retrieving Simultaneously (`StorageHaulAndSearchPatches`)**:
   - Because items reside physically on the building's `SlotGroup` cells, vanilla AI (`WorkGiver_DoBill`, `GenClosest`, etc.) finds them automatically.
-  - **Virtual Reservations**: `ReservationManager.CanReserve` (via atomic `StorageCatalog.GetAvailableCountForJob`), `CanReserveStack`, `Reserve`, `Release`, `ReleaseClaimedBy` (using read-only `TryGetExistingForMap` and lock-free `ReleaseReservation` short-circuit when idle), and `ReservedBy` map thing-target reservations inside `Building_ArchoStorage` to `StorageCatalog.TryReserve(job.loadID, pawnId, key, qty)`, preventing single-pawn lockouts on merged stacks and tracking per-job reserved quantities without prematurely moving or splitting items.
-  - **Pickup Toil Wrapping & Stack Substitution**: `Toils_Haul.StartCarryThing`, `Toils_Ingest.PickupIngestible`, `Toils_Tend.PickupMedicine`, and both overloads of `Toils_Haul.TakeToInventory` are postfixed to release the job's `VirtualReservation` on arrival and automatically substitute an equivalent live stack from a nearby `Building_ArchoStorage` if the originally targeted stack was merged or consumed while the pawn was walking.
+  - **Virtual Reservations**: `ReservationManager.CanReserve` (via atomic `StorageCatalog.GetAvailableCountForJob`), `CanReserveStack` (via `StorageCatalog.GetReservableStackCountForJob`, treating a job's own existing reservation as available and clamping to the targeted stack's `stackCount`), `Reserve`, `Release` (which releases virtual reservations and delegates to `StorageOwnershipPolicy.ShouldForwardReservationReleaseToVanilla` so managed targets without a matching vanilla reservation skip vanilla release and avoid spurious `"wasn't reserved"` errors), `ReleaseClaimedBy` (using `TryGetExistingForMap` and lock-free `ReleaseReservation` short-circuit when idle), and `ReservedBy` map thing-target reservations inside `Building_ArchoStorage` to `StorageCatalog.TryReserve(job.loadID, pawnId, key, qty)`, preventing single-pawn lockouts on merged stacks and tracking per-job reserved quantities without prematurely moving or splitting items.
+  - **Pickup Toil Wrapping & Stack Substitution**: `Toils_Haul.StartCarryThing`, `Toils_Ingest.PickupIngestible`, `Toils_Tend.PickupMedicine`, and both overloads of `Toils_Haul.TakeToInventory` are postfixed to release the job's `VirtualReservation` on arrival and automatically substitute an equivalent live stack (first via $O(1)$ lookup at the original target's cell, falling back to adjacent/nearby `Building_ArchoStorage` cores) if the originally targeted stack was merged or consumed while the pawn was walking.
   - **Trade & Caravan Stack Normalization (`TradeAndCaravanPatches`)**: `Pawn_TraderTracker.GiveSoldThingToTrader` and `TradeShip.GiveSoldThingToTrader` prefixes extract oversized stacks via `ExtractStacksForTrade` (or split chunks) so delivered stacks never exceed `def.stackLimit`.
 
 ## 3.4 Power & Refrigeration System
@@ -271,10 +277,10 @@ To provide unlimited practical storage with full vanilla AI/bill/resource/trade/
 - **Rotting & Melting Mechanics**:
   - **Spawned Items (`VisualAndInteractionPatches`)**:
     - When `IsRefrigerating == true`: Harmony prefixes on `CompRottable.CompTickRare`, `CompRottable.CompTickInterval`, `CompTemperatureDamaged.CompTick`, and `CompTemperatureDamaged.CompTickRare` return `false`, completely halting rotting and heat/melting damage.
-    - When `IsRefrigerating == false`: Native RimWorld ticks progress rot and temperature damage at the room's ambient temperature. Every `250` ticks (`PerishableTickInterval`), `SyncPerishableBucketsOnMap()` iterates only `PerishableBuckets` to re-index items whose `RotStage`/`RotBucket` changed or remove spoiled/destroyed items.
+    - When `IsRefrigerating == false`: Native RimWorld ticks progress rot and temperature damage at the room's ambient temperature. Every `250` ticks (`PerishableTickInterval`), `SyncPerishableBucketsOnMap()` iterates only `PerishableBuckets` to atomically re-index items whose `RotStage`/`RotBucket` changed via `_catalog.TryReindexItem` or remove spoiled/destroyed items.
   - **Stashed Items While Minified (`WealthAndResourcePatches` & `Building_ArchoStorage`)**:
     - `_innerContainer.dontTickContents = true` prevents unspawned ticking; `ThingOwnerUtility.ContentsSuspended` (`true`) and `ThingOwnerUtility.TryGetFixedTemperature` (`-10f` °C) report cryo-stasis while `IsRefrigerating == true`.
-    - On reinstall (`SpawnSetup` with `!respawningAfterLoad`), if `!RefrigerationSwitchEnabled` and `_lastRotProcessedTick > 0`, `ProcessStashedPerishableDelta` advances `CompRottable.RotProgress` using `GenTemperature.RotRateAtTemperature` and ticks `CompTemperatureDamaged.CompTickRare` (up to 24 steps), re-indexing any item whose `ItemGroupKey` changed (rot stage, rot bucket, or hit points) and removing any spoiled/destroyed items via reverse-indexed `_catalog.RemoveExactItem(item)`.
+    - On reinstall (`SpawnSetup` with `!respawningAfterLoad`), if `!RefrigerationSwitchEnabled` and `_lastRotProcessedTick > 0`, `ProcessStashedPerishableDelta` checks both the outer item and minified inner item (`TryGetCompOnItemOrInner`) to advance `CompRottable.RotProgress` using `GenTemperature.RotRateAtTemperature` and tick `CompTemperatureDamaged.CompTickRare` (up to 24 steps), atomically re-indexing any item whose `ItemGroupKey` changed via `_catalog.TryReindexItem` and removing any spoiled/destroyed items via reverse-indexed `_catalog.RemoveExactItem(item)`.
 
 ## 3.5 Colony Wealth & Resource Integration
 
@@ -323,7 +329,7 @@ When multiple `Building_ArchoStorage` objects are selected simultaneously (`Comm
 
 ## 3.7 Search Window for Stored Items (`Dialog_ArchoStorageSearch`)
 
-Opening via **Check Contents** displays a non-pausing, draggable, resizable RimWorld `Window` (`InitialSize = (880, 640)`). Refresh gating is managed by `SearchRefreshCoordinator` combining a `30`-tick minimum game-tick interval (skipping polling while paused) and a `0.5s` minimum real-time throttle (preventing rebuild storms at 3x/4x speed), classifying catalog deltas via `StorageCatalog.Version` and `StructureVersion` into `None`, `CountsOnly` (in-place snapshot updates without re-sorting or re-filtering), or `FullRebuild` (reusing cached `StoredEntry` metadata for unchanged representatives). `StoredEntry` caches display labels, descriptions, search corpus, categories, and formatted quantity text/widths (invalidated only when counts change), and `Dialog_ArchoStorageSearch` caches the quantity notice string and preserves selection in a single `ApplyFilter` pass. The window contains:
+Opening via **Check Contents** displays a non-pausing, draggable, resizable RimWorld `Window` (`InitialSize = (880, 640)`). Refresh gating is managed by `SearchRefreshCoordinator` combining a `30`-tick minimum game-tick interval (skipping polling while paused) and a `0.5s` minimum real-time throttle (preventing rebuild storms at 3x/4x speed), classifying catalog deltas via `StorageCatalog.Version` and `StructureVersion` into `None`, `CountsOnly` (in-place snapshot updates without re-sorting or re-filtering), or `FullRebuild` (reusing cached `StoredEntry` metadata for unchanged representatives and a reusable `_categorySet`). `StoredEntry` caches display labels, descriptions, search corpus, categories, and formatted quantity text/widths (invalidated only when counts change), and `Dialog_ArchoStorageSearch` caches the quantity notice string, preserves selection in a single `ApplyFilter` pass, and resets detail scroll positions when selecting a different item. The window contains:
 
 1. **Keyword Search**:
    - Text input field with placeholder and `Clear` button.
@@ -379,12 +385,13 @@ Opening via **Check Contents** displays a non-pausing, draggable, resizable RimW
 | `ArchoStorageCellLayout` | Internal static helper managing physical 4-cell placement/balancing (using stack-allocated `[InlineArray(4)]` buffers for zero-allocation `2x2` ingestion), stack merging, map-cell reconciliation, visual cache cleanup, and adjacent drop-cell selection. |
 | `ArchoStorageSelectionUtility` | Shared helper collecting selected `Building_ArchoStorage` instances and evaluating combined selection states without allocations. |
 | `RimWorldItemAdapter` | `IItemAdapter<Thing>` bridging `Thing` stack counts, limits, market values, unlimited merging, and stack splitting to `StorageCatalog<Thing>`. |
-| `ItemGroupKeyFactory` | Extracts `ItemGroupKey` attributes (with a zero-list fast path for 2-ingredient meals and zero-allocation fast path for non-books) and classifies perishable items (`CompRottable` / `CompTemperatureDamaged`) from `Thing`s. |
+| `ItemGroupKeyFactory` | Extracts `ItemGroupKey` attributes (with a zero-list fast path for 2-ingredient meals, zero-allocation fast path for non-books, zero-reflection .NET 10 `[UnsafeAccessor]` field reads with `MissingFieldException` fallback for book doers, and zero-boxing `Dictionary` enumeration) and classifies perishable items (`CompRottable` / `CompTemperatureDamaged`) from `Thing`s. |
 | `BookAttributeSignatureBuilder` | Builds canonical, collision-free, order-independent signatures for `Book` and `CompReadable` attributes. |
 | `Command_ArchoToggle` | Custom `Command_Toggle` implementing mixed-state ("treated as OFF") display and single-shot synchronized bulk toggle across multi-selected cores. |
 | `CompArchoGlower` / `CompProperties_ArchoGlower` | `CompGlower` subclass emitting cyan glow only while the parent core is spawned and actively refrigerating. |
-| `MapComponent_ArchoStorageRegistry` | Per-map registry maintaining a `Volatile`-synchronized $O(1)$ lock-free `_storageByCell` lookup grid, side-effect-free `TryGetExistingForMap`, `_spawnedSnapshot`, `GetTotalSpawnedTrackedWealth()`, debounced `MapAccountingCoordinator` ticking, and post-load `FinalizeInit()` reconciliation. |
-| `StorageCatalog<TItem>` | Thread-safe, $O(1)$-indexed catalog (`Dictionary<ItemGroupKey, Bucket>`, reverse index `_itemKeys`, and `ItemIndices` swap-with-last); exposes lock-free `TotalItemCount`, `TotalMarketValue`, `DistinctGroupCount`, `PerishableGroupCount`, `HasActiveReservations`, `Version`, and `StructureVersion`, atomic `GetAvailableCountForJob`, allocation-free `TryCopyBucketItems` and `FillEvenCellCounts`, and `VirtualReservation` management. |
+| `MapComponent_ArchoStorageRegistry` | Per-map registry maintaining a `Volatile`-synchronized $O(1)$ lock-free `_storageByCell` lookup grid, side-effect-free `TryGetExistingForMap`, immutable `_spawnedSnapshot`, `GetTotalSpawnedExcludedWealth()`, debounced `MapAccountingCoordinator` ticking, and post-load `FinalizeInit()` reconciliation. |
+| `StorageCatalog<TItem>` | Thread-safe, $O(1)$-indexed catalog (`Dictionary<ItemGroupKey, Bucket>`, reverse index `_itemKeys`, `ItemIndices` swap-with-last, and lazily allocated per-bucket `ReservedJobIds`); exposes lock-free `TotalItemCount`, `TotalMarketValue`, `DistinctGroupCount`, `PerishableGroupCount`, `HasActiveReservations`, `Version`, and `StructureVersion`, atomic `TryReindexItem`, `GetAvailableCountForJob`, `GetReservableStackCountForJob`, allocation-free `TryCopyBucketItems` and `FillEvenCellCounts`, and `VirtualReservation` management. |
+| `StorageOwnershipPolicy` | Pure domain policy governing storable item candidacy (rejecting self, non-items, and nested/minified `ArchoStorage_Core`), suppression of `TryGetInnerInteractableThingOwner`, and safe `ReservationManager.Release` forwarding. |
 | `ItemGroupKey` | Immutable `readonly struct` (`IEquatable<ItemGroupKey>`) with precomputed hash capturing 14 gameplay-relevant item attributes. |
 | `VirtualReservation` | Immutable `readonly struct` (`IEquatable<VirtualReservation>` with `==`/`!=`) tracking `(JobId, PawnId, Key, Quantity)` claims on stored buckets. |
 | `RefrigerationController` | Thread-safe state machine encoding `(_switchEnabled, _isRefrigerating)` in an atomic bitmask for lock-free reads, atomic `TrySetSwitchEnabled`, fixed `1,200 W` demand, and anti-oscillation brownout hysteresis. |
@@ -432,18 +439,19 @@ On `Scribe.mode == LoadSaveMode.PostLoadInit`:
 
 ## 5.1 Automated Unit Tests (`ArchoStorage.Tests`)
 
-Pure C# domain, policy, and compiler logic is decoupled from RimWorld runtime dependencies and verified via `dotnet test` (`Microsoft.Testing.Platform`, MSTest 4.5.3, CI in `.github/workflows/test.yml`, 66 tests across 11 test classes):
+Pure C# domain, policy, and compiler logic is decoupled from RimWorld runtime dependencies and verified via `dotnet test` (`Microsoft.Testing.Platform`, MSTest 4.5.3, CI in `.github/workflows/test.yml`, 89 tests across 13 test classes using shared `TestFileLocator`):
+- `BookAttributeSignatureBuilderTests`: Verifies canonical signature generation, order independence, `-0f`/`NaN` normalization, delimiter collision safety, concurrency safety, and that `ItemGroupKeyFactory` uses `[UnsafeAccessor]` instead of `System.Reflection`.
 - `BuildingStatPolicyTests`: Verifies `MaxHitPoints` hiding policy and validates `Buildings_ArchoStorage.xml` attributes (`thingClass`, `useHitPoints = false`, no `MaxHitPoints`/`damageData`, allows `Buildings`, disallows `Plants` and `ArchoStorage_Core`).
 - `DynamicStackLimitCoordinatorTests`: Verifies no-op within limit, elevation/restoration, nested scope depth tracking, and 16-thread concurrency safety.
-- `BookAttributeSignatureBuilderTests`: Verifies canonical signature generation, order independence, `-0f`/`NaN` normalization, delimiter collision safety, and concurrency safety.
 - `ItemGroupKeyTests`: Identical items group together; differing stuff, quality, hit points, taint, biocoding, style, color, rot, ingredients, inner building, or book attributes produce distinct keys.
-- `MapAccountingCoordinatorTests`: Verifies wealth recount event filtering (`TransferOrMutate` vs. `PerishedOrDestroyed`), 120-tick cooldown batching, immediate flush cooldown reset, and concurrent request/flush consistency.
+- `MapAccountingCoordinatorTests`: Verifies wealth recount event filtering (`TransferOrMutate` vs. `PerishedOrDestroyed`), `AdjustItemWealth` calculations/clamping, 120-tick cooldown batching, immediate flush cooldown reset, and concurrent request/flush consistency.
 - `MultiSelectSwitchTests`: Mixed states `[true, false]` evaluate to `false` ("OFF") and toggle all targets to `true`; `[true, true]` evaluates to `true` and toggles all to `false`, including allocation-free generic overloads.
 - `QuantityResolverTests`: Empty/0 resolves to 1 stack (`min(stackLimit, available)`); non-stackable clamps to 1; values above 1 stack clamp properly; `SanitizeNumericInput` fast path and long input handling.
 - `RefrigerationControllerTests`: 0W when switch OFF; fixed 1,200W when ON; brownout suspends refrigeration and prevents oscillation until generation surplus `>= 1200`; despawned/disconnected suspension, atomic `TrySetSwitchEnabled`, and concurrency safety.
 - `SearchRefreshCoordinatorTests`: Verifies combined game-tick + real-time throttling, `None` / `CountsOnly` / `FullRebuild` classification, clock-rewind handling, and thread safety.
 - `SidearmDelegateCompilerTests`: Verifies Expression-Tree compilation of 2/3/4-arg equip methods, 2/3-arg `CanCarrySidearm` checks, null-safe `CompSidearmMemory` notifications, and thread safety.
-- `StorageCatalogTests`: Stackable virtual merging and clamped extraction, 4-cell `RegisterPlacedItem` (including cross-key re-indexing) + `SyncBucketFromLiveItems`, `TryCopyBucketItems`, `ComputeEvenCellCounts` / `FillEvenCellCounts`, reverse `_itemKeys` index, `Version` / `StructureVersion` tracking, 50,000 non-stackable insert/remove performance benchmark, `VirtualReservation` clamping/release/operators, `HasActiveReservations`, atomic `GetAvailableCountForJob`, `ExtractForTrade`, and concurrent operations.
+- `StorageCatalogTests`: Stackable virtual merging and clamped extraction, 4-cell `RegisterPlacedItem` (including cross-key re-indexing) + `SyncBucketFromLiveItems`, atomic `TryReindexItem` (including concurrent reader consistency without transient zero dips), `TryCopyBucketItems`, `ComputeEvenCellCounts` / `FillEvenCellCounts`, reverse `_itemKeys` index, `Version` / `StructureVersion` tracking, 50,000 non-stackable insert/remove performance benchmark, `VirtualReservation` clamping/release/operators, `HasActiveReservations`, atomic `GetAvailableCountForJob` / `GetReservableStackCountForJob`, `ExtractForTrade`, and concurrent operations.
+- `StorageOwnershipPolicyTests`: Verifies storable item candidacy rules, `TryGetInnerInteractableThingOwner` suppression, `ReservationManager.Release` forwarding policy, minifiable XML configuration, and source-level patch guardrails.
 - `StoredThingGizmoPolicyTests`: Verifies thread-local suppression scope nesting, underflow safety, `SlotGroup.HeldThings` suppression scope, and `Command_SelectStorage` filtering.
 
 ## 5.2 In-Game Integration & Stress Tests

@@ -81,7 +81,7 @@ namespace ArchoStorage.Tests
     [TestMethod]
     public void BuildingDefXml_IsMinifiableForUninstallAndReinstall()
     {
-      string xmlPath = FindModFile(
+      string xmlPath = TestFileLocator.FindModFile(
         "1.7", "Defs", "ThingDefs_Buildings", "Buildings_ArchoStorage.xml");
       XDocument doc = XDocument.Load(xmlPath);
       XElement def = doc.Root!
@@ -101,36 +101,18 @@ namespace ArchoStorage.Tests
     public void RegistryAndPatches_GuardNonItemsAndSuppressInteractableOwner()
     {
       string registrySource = File.ReadAllText(
-        FindModFile("ArchoStorage", "Core", "MapComponent_ArchoStorageRegistry.cs"));
+        TestFileLocator.FindModFile("ArchoStorage", "Core", "MapComponent_ArchoStorageRegistry.cs"));
       Assert.IsTrue(registrySource.Contains("ThingCategory.Item", StringComparison.Ordinal));
       Assert.IsTrue(registrySource.Contains("IsStorableCandidate", StringComparison.Ordinal));
 
       string patchesSource = File.ReadAllText(
-        FindModFile("ArchoStorage", "Patches", "StorageHaulAndSearchPatches.cs"));
+        TestFileLocator.FindModFile("ArchoStorage", "Patches", "StorageHaulAndSearchPatches.cs"));
       Assert.IsTrue(patchesSource.Contains("TryGetInnerInteractableThingOwner", StringComparison.Ordinal));
       Assert.IsTrue(patchesSource.Contains("ShouldSuppressInteractableThingOwner", StringComparison.Ordinal));
       Assert.IsTrue(patchesSource.Contains("GetReservableStackCountForJob", StringComparison.Ordinal));
       Assert.IsTrue(patchesSource.Contains("Release_Prefix", StringComparison.Ordinal));
       Assert.IsTrue(patchesSource.Contains("ShouldForwardReservationReleaseToVanilla", StringComparison.Ordinal));
       Assert.IsFalse(patchesSource.Contains("Catalog.GetAvailableCount(", StringComparison.Ordinal));
-    }
-
-    private static string FindModFile(params string[] pathSegments)
-    {
-      string relativePath = Path.Combine(pathSegments);
-      var dir = new DirectoryInfo(AppContext.BaseDirectory);
-      while (dir != null)
-      {
-        string candidate = Path.Combine(dir.FullName, relativePath);
-        if (File.Exists(candidate))
-        {
-          return candidate;
-        }
-
-        dir = dir.Parent;
-      }
-
-      throw new FileNotFoundException($"Could not locate '{relativePath}' above '{AppContext.BaseDirectory}'.");
     }
   }
 }

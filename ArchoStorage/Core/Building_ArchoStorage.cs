@@ -33,11 +33,12 @@ namespace ArchoStorage.Core
     internal const int SafeSpaceRemaining = 4096;
 
     private static readonly object AssetLoadLock = new();
-    private static volatile Graphic? _offGraphic;
-    private static volatile Graphic? _onGraphic;
-    private static volatile Texture2D? _checkContentsIcon;
-    private static volatile Texture2D? _wealthCountIcon;
-    private static volatile Texture2D? _refrigerationIcon;
+    private static volatile bool _assetsLoaded;
+    private static Graphic? _offGraphic;
+    private static Graphic? _onGraphic;
+    private static Texture2D? _checkContentsIcon;
+    private static Texture2D? _wealthCountIcon;
+    private static Texture2D? _refrigerationIcon;
 
     // Preserved for legacy save migration and Uninstall/Reinstall (MinifiedThing) stashing.
     private ThingOwner<Thing> _innerContainer;
@@ -930,9 +931,15 @@ namespace ArchoStorage.Core
           }
 
           ItemGroupKey newKey = ItemGroupKeyFactory.Create(item);
-          if (!newKey.Equals(key) && _catalog.RemoveExactItem(item, key))
+          if (!newKey.Equals(key)
+            && _catalog.TryReindexItem(
+              item,
+              key,
+              newKey,
+              ItemGroupKeyFactory.IsPerishable(item),
+              allowMerge: false,
+              out _))
           {
-            _catalog.RegisterPlacedItem(item, newKey, ItemGroupKeyFactory.IsPerishable(item));
             changed = true;
           }
         }
@@ -969,7 +976,7 @@ namespace ArchoStorage.Core
             continue;
           }
 
-          CompRottable? rot = item.TryGetComp<CompRottable>();
+          CompRottable? rot = TryGetCompOnItemOrInner<CompRottable>(item);
           if (rot != null && rot.Active && rotRate > 0f)
           {
             rot.RotProgress += deltaTicks * rotRate;
@@ -982,7 +989,7 @@ namespace ArchoStorage.Core
             currentKey = ReindexStashedItemGroup(item, currentKey);
           }
 
-          CompTemperatureDamaged? tempDmg = item.TryGetComp<CompTemperatureDamaged>();
+          CompTemperatureDamaged? tempDmg = TryGetCompOnItemOrInner<CompTemperatureDamaged>(item);
           if (tempDmg != null)
           {
             int steps = Math.Max(1, Math.Min(24, deltaTicks / PerishableTickInterval));
@@ -1031,17 +1038,28 @@ namespace ArchoStorage.Core
 
       using (EnterReconcile(mapCells: false, internalContainer: true))
       {
-        if (_catalog.RemoveExactItem(item, oldKey))
+        if (_catalog.TryReindexItem(
+          item,
+          oldKey,
+          newKey,
+          ItemGroupKeyFactory.IsPerishable(item),
+          allowMerge: true,
+          out bool absorbed)
+          && absorbed
+          && _innerContainer.Contains(item))
         {
-          bool absorbed = _catalog.Add(item, newKey, ItemGroupKeyFactory.IsPerishable(item));
-          if (absorbed && _innerContainer.Contains(item))
-          {
-            _innerContainer.Remove(item);
-          }
+          _innerContainer.Remove(item);
         }
       }
 
       return newKey;
+    }
+
+    private static T? TryGetCompOnItemOrInner<T>(Thing item) where T : ThingComp
+    {
+      Thing inner = item.GetInnerIfMinified();
+      T? comp = inner.TryGetComp<T>();
+      return comp != null || ReferenceEquals(inner, item) ? comp : item.TryGetComp<T>();
     }
 
     private void RebuildCatalogFromInnerContainer()
@@ -1116,17 +1134,18 @@ namespace ArchoStorage.Core
 
     private static void EnsureAssetsLoaded()
     {
-      if (_offGraphic != null
-        && _onGraphic != null
-        && _checkContentsIcon != null
-        && _wealthCountIcon != null
-        && _refrigerationIcon != null)
+      if (_assetsLoaded)
       {
         return;
       }
 
       lock (AssetLoadLock)
       {
+        if (_assetsLoaded)
+        {
+          return;
+        }
+
         _offGraphic ??= GraphicDatabase.Get<Graphic_Multi>(
           "Things/Building/ArchoStorage/ArchoStorage_Off",
           ShaderDatabase.Cutout,
@@ -1142,6 +1161,7 @@ namespace ArchoStorage.Core
         _checkContentsIcon ??= ContentFinder<Texture2D>.Get("UI/Commands/CheckContents", reportFailure: false) ?? BaseContent.BadTex;
         _wealthCountIcon ??= ContentFinder<Texture2D>.Get("UI/Commands/WealthCount", reportFailure: false) ?? BaseContent.BadTex;
         _refrigerationIcon ??= ContentFinder<Texture2D>.Get("UI/Commands/Refrigeration", reportFailure: false) ?? BaseContent.BadTex;
+        _assetsLoaded = true;
       }
     }
 

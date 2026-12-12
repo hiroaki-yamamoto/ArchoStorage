@@ -130,6 +130,7 @@ namespace ArchoStorage.UI
     private readonly List<StoredEntry> _allEntries = new();
     private readonly List<StoredEntry> _filteredEntries = new();
     private readonly List<ThingCategoryDef> _availableCategories = new();
+    private readonly HashSet<ThingCategoryDef> _categorySet = new();
     private Dictionary<EntryCacheKey, StoredEntry> _entryCache = new();
 
     private string _searchKeyword = string.Empty;
@@ -327,7 +328,12 @@ namespace ArchoStorage.UI
 
         if (Widgets.ButtonInvisible(rowRect))
         {
-          _selectedEntry = entry;
+          if (!ReferenceEquals(_selectedEntry, entry))
+          {
+            _selectedEntry = entry;
+            _descScrollPos = Vector2.zero;
+            _attrScrollPos = Vector2.zero;
+          }
         }
       }
 
@@ -646,13 +652,13 @@ namespace ArchoStorage.UI
         rows.Add(new("ArchoStorage_AttrTainted".Translate(), "ArchoStorage_AttrYes".Translate()));
       }
 
-      CompBiocodable? bio = inner.TryGetComp<CompBiocodable>() ?? rep.TryGetComp<CompBiocodable>();
+      CompBiocodable? bio = TryGetCompOnInnerOrOuter<CompBiocodable>(inner, rep);
       if (bio != null && bio.Biocoded)
       {
         rows.Add(new("ArchoStorage_AttrBiocoded".Translate(), bio.CodedPawnLabel ?? "ArchoStorage_AttrYes".Translate().ToString()));
       }
 
-      CompRottable? rot = inner.TryGetComp<CompRottable>() ?? rep.TryGetComp<CompRottable>();
+      CompRottable? rot = TryGetCompOnInnerOrOuter<CompRottable>(inner, rep);
       if (rot != null)
       {
         rows.Add(new("ArchoStorage_AttrRotState".Translate(), $"{rot.Stage} ({rot.RotProgressPct:P0})"));
@@ -706,8 +712,14 @@ namespace ArchoStorage.UI
     private static float ReadRotProgressPct(Thing rep)
     {
       Thing inner = rep.GetInnerIfMinified();
-      CompRottable? rot = inner.TryGetComp<CompRottable>() ?? rep.TryGetComp<CompRottable>();
+      CompRottable? rot = TryGetCompOnInnerOrOuter<CompRottable>(inner, rep);
       return rot?.RotProgressPct ?? -1f;
+    }
+
+    private static T? TryGetCompOnInnerOrOuter<T>(Thing inner, Thing outer) where T : ThingComp
+    {
+      T? comp = inner.TryGetComp<T>();
+      return comp != null || ReferenceEquals(inner, outer) ? comp : outer.TryGetComp<T>();
     }
 
     private void RefreshIfNeeded()
@@ -810,7 +822,7 @@ namespace ArchoStorage.UI
 
       var nextCache = new Dictionary<EntryCacheKey, StoredEntry>(_entryCache.Count);
       _allEntries.Clear();
-      var catSet = new HashSet<ThingCategoryDef>();
+      _categorySet.Clear();
 
       for (int i = 0; i < _buildings.Count; i++)
       {
@@ -844,7 +856,7 @@ namespace ArchoStorage.UI
           _allEntries.Add(entry);
           for (int c = 0; c < entry.Categories.Count; c++)
           {
-            catSet.Add(entry.Categories[c]);
+            _categorySet.Add(entry.Categories[c]);
           }
         }
       }
@@ -854,14 +866,14 @@ namespace ArchoStorage.UI
       _allEntries.Sort(static (a, b) => string.Compare(a.DisplayLabel, b.DisplayLabel, StringComparison.OrdinalIgnoreCase));
 
       _availableCategories.Clear();
-      foreach (ThingCategoryDef category in catSet)
+      foreach (ThingCategoryDef category in _categorySet)
       {
         _availableCategories.Add(category);
       }
 
       _availableCategories.Sort(static (a, b) => string.Compare(a.label, b.label, StringComparison.OrdinalIgnoreCase));
 
-      if (_selectedCategory != null && !catSet.Contains(_selectedCategory))
+      if (_selectedCategory != null && !_categorySet.Contains(_selectedCategory))
       {
         _selectedCategory = null;
       }

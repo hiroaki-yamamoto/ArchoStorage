@@ -776,5 +776,96 @@ namespace ArchoStorage.Tests
       Assert.AreEqual(3, catalog.GetReservableStackCountForJob(key, jobId: 102, targetStackCount: stack.StackCount));
       Assert.AreEqual(0, catalog.GetReservableStackCountForJob(key, jobId: 103, targetStackCount: stack.StackCount));
     }
+
+    [TestMethod]
+    public void TryReindexItem_AtomicallyMovesAndMergesItemsAcrossKeys()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var freshKey = new ItemGroupKey("MealSimple", rotStage: 0, rotBucket: 0);
+      var agingKey = new ItemGroupKey("MealSimple", rotStage: 0, rotBucket: 4);
+
+      var meal1 = new FakeItem("MealSimple", 5, 10, 12.0);
+      var meal2 = new FakeItem("MealSimple", 3, 10, 12.0);
+      Assert.IsTrue(catalog.RegisterPlacedItem(meal1, freshKey, isPerishable: true));
+      Assert.IsTrue(catalog.RegisterPlacedItem(meal2, agingKey, isPerishable: true));
+
+      // Move without merging keeps distinct instances under the new key.
+      Assert.IsTrue(catalog.TryReindexItem(meal1, freshKey, agingKey, isPerishable: true, allowMerge: false, out bool absorbedNoMerge));
+      Assert.IsFalse(absorbedNoMerge);
+      Assert.AreEqual(8L, catalog.TotalItemCount);
+      Assert.AreEqual(1, catalog.DistinctGroupCount);
+      Assert.HasCount(2, catalog.GetBucketItems(agingKey));
+      Assert.IsTrue(catalog.TryGetItemKey(meal1, out ItemGroupKey updatedKey));
+      Assert.AreEqual(agingKey, updatedKey);
+
+      // Re-indexing back with allowMerge absorbs into existing stack in the destination bucket.
+      var rottenKey = new ItemGroupKey("MealSimple", rotStage: 1, rotBucket: 20);
+      var meal3 = new FakeItem("MealSimple", 4, 10, 12.0);
+      Assert.IsTrue(catalog.RegisterPlacedItem(meal3, rottenKey, isPerishable: true));
+      Assert.IsTrue(catalog.TryReindexItem(meal1, agingKey, rottenKey, isPerishable: true, allowMerge: true, out bool absorbedMerge));
+      Assert.IsTrue(absorbedMerge);
+      Assert.AreEqual(9, meal3.StackCount);
+      Assert.AreEqual(12L, catalog.TotalItemCount);
+      Assert.AreEqual(2, catalog.DistinctGroupCount);
+      Assert.IsFalse(catalog.TryGetItemKey(meal1, out _));
+    }
+
+    [TestMethod]
+    public void TryReindexItem_NoOpOnSameKeyOrMismatchedExpectedKey()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var keyA = new ItemGroupKey("MealSimple", rotStage: 0, rotBucket: 0);
+      var keyB = new ItemGroupKey("MealSimple", rotStage: 0, rotBucket: 5);
+      var meal = new FakeItem("MealSimple", 5, 10, 12.0);
+      catalog.RegisterPlacedItem(meal, keyA, isPerishable: true);
+
+      long versionBefore = catalog.Version;
+      Assert.IsFalse(catalog.TryReindexItem(meal, keyA, keyA, isPerishable: true, allowMerge: false, out _));
+      Assert.IsFalse(catalog.TryReindexItem(meal, keyB, keyA, isPerishable: true, allowMerge: false, out _));
+      Assert.AreEqual(versionBefore, catalog.Version);
+      Assert.AreEqual(5L, catalog.TotalItemCount);
+    }
+
+    [TestMethod]
+    public void TryReindexItem_ConcurrentReindexAndReadsNeverLoseItemCount()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var keyA = new ItemGroupKey("MealSimple", rotStage: 0, rotBucket: 1);
+      var keyB = new ItemGroupKey("MealSimple", rotStage: 0, rotBucket: 2);
+      var meal = new FakeItem("MealSimple", 10, 10, 12.0);
+      catalog.RegisterPlacedItem(meal, keyA, isPerishable: true);
+
+      using var cts = new CancellationTokenSource();
+      var readerTask = Task.Run(() =>
+      {
+        while (!cts.IsCancellationRequested)
+        {
+          // Under atomic reindex, lock-free totals and group counts never transiently drop to 0.
+          Assert.AreEqual(10L, catalog.TotalItemCount);
+          Assert.AreEqual(1, catalog.DistinctGroupCount);
+          Assert.AreEqual(1, catalog.PerishableGroupCount);
+          Assert.AreEqual(120.0, catalog.TotalMarketValue, 0.001);
+          Assert.IsTrue(catalog.TryGetItemKey(meal, out _));
+        }
+      });
+
+      try
+      {
+        ItemGroupKey current = keyA;
+        for (int i = 0; i < 2000; i++)
+        {
+          ItemGroupKey next = current.Equals(keyA) ? keyB : keyA;
+          Assert.IsTrue(catalog.TryReindexItem(meal, current, next, isPerishable: true, allowMerge: false, out _));
+          current = next;
+        }
+      }
+      finally
+      {
+        cts.Cancel();
+        readerTask.GetAwaiter().GetResult();
+      }
+
+      Assert.AreEqual(10L, catalog.TotalItemCount);
+    }
   }
 }

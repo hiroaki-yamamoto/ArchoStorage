@@ -35,7 +35,7 @@ namespace ArchoStorage.Tests
     [TestMethod]
     public void BuildingDefXml_ReferencesExistingThingClassAndHasNoHitPoints()
     {
-      string xmlPath = FindModFile(
+      string xmlPath = TestFileLocator.FindModFile(
         "1.7", "Defs", "ThingDefs_Buildings", "Buildings_ArchoStorage.xml");
       XDocument doc = XDocument.Load(xmlPath);
       XElement def = doc.Root!
@@ -45,7 +45,7 @@ namespace ArchoStorage.Tests
       string? declaredThingClass = (string?)def.Element("thingClass");
       Assert.AreEqual($"ArchoStorage.Core.{nameof(Building_ArchoStorage)}", declaredThingClass);
 
-      string csPath = FindModFile(
+      string csPath = TestFileLocator.FindModFile(
         "ArchoStorage", "Core", "Building_ArchoStorage.cs");
       string csSource = File.ReadAllText(csPath);
       Assert.IsTrue(csSource.Contains("namespace ArchoStorage.Core", StringComparison.Ordinal));
@@ -70,7 +70,7 @@ namespace ArchoStorage.Tests
     [TestMethod]
     public void BuildingDefXml_AllowsReinstallableBuildingsAndPreventsSelfNesting()
     {
-      string xmlPath = FindModFile(
+      string xmlPath = TestFileLocator.FindModFile(
         "1.7", "Defs", "ThingDefs_Buildings", "Buildings_ArchoStorage.xml");
       XDocument doc = XDocument.Load(xmlPath);
       XElement def = doc.Root!
@@ -107,31 +107,6 @@ namespace ArchoStorage.Tests
         .Select(e => e.Value.Trim())
         .ToArray() ?? Array.Empty<string>();
       CollectionAssert.Contains(defaultCategories, "Buildings");
-    }
-
-    private static string FindModFile(params string[] pathSegments)
-    {
-      if (pathSegments == null || pathSegments.Length == 0)
-      {
-        throw new ArgumentException(
-          "At least one path segment must be provided.",
-          nameof(pathSegments));
-      }
-
-      string relativePath = Path.Combine(pathSegments);
-      var dir = new DirectoryInfo(AppContext.BaseDirectory);
-      while (dir != null)
-      {
-        string candidate = Path.Combine(dir.FullName, relativePath);
-        if (File.Exists(candidate))
-        {
-          return candidate;
-        }
-
-        dir = dir.Parent;
-      }
-
-      throw new FileNotFoundException($"Could not locate '{relativePath}' above '{AppContext.BaseDirectory}'.");
     }
   }
 }

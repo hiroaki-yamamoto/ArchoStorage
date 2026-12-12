@@ -48,7 +48,7 @@ This library aims to create a mod for RimWorld that provides high-capacity stora
 - Display the following components in this window:
   - Keyword search
   - Category filter
-  - Selectable list showing items and quantities
+  - Selectable list showing items and quantities (including reserved quantities when items are claimed by active jobs)
   - Item description
   - Item attribute summary
   - "Show details of the selected item" button
@@ -75,12 +75,15 @@ This library aims to create a mod for RimWorld that provides high-capacity stora
 - Even when placed next to a wall, it does not obstruct Pawns from installing, uninstalling, or repairing wall-mounted items
 - The object functions as a storage building like a shelf.
   - Has the default storage filter and link functions
+  - Allows storing minified buildings (`Buildings`), while disallowing `Plants` and nested `ArchoStorage_Core` buildings (including minified ones)
 - The object can be uninstalled and reinstalled
+  - Uninstalling stashes stored items into an internal container without dropping or destroying them, preserving switch states and storage settings across reinstall
 - When items are stored in the object, they are treated as items inside the object.
   - No upper limit on storage quantity
     - Therefore, **care must be taken so that storing huge quantities of items (e.g., 50,000 robes) does not significantly impact game performance.**
 - When items are stored in the object, those items are hidden from view
 - When the object is deconstructed (deconstruct, not uninstall), the stored items are destroyed (vanish)
+  - If the object is forcibly destroyed by engine events (e.g., overhead mountain collapse or dev tools via `KillFinalize`), stored items are dropped nearby in stack-limit-clamped stacks as a safety fallback
 - Storing items does not interfere with multiple Pawns searching for, retrieving, or storing items
 - To achieve the above, stored items are kept as hidden, unselectable physical entities on the object's map cells while spawned, applying 4-cell distribution and beyond-limit stack merging to all stackable items and O(1)-indexed tracking for non-stackables (stashing into an internal container only when uninstalled/minified).
 - Provides a refrigeration function
@@ -91,15 +94,16 @@ This library aims to create a mod for RimWorld that provides high-capacity stora
 ## Command Palette
 - When multiple objects are selected and the values of each switch button differ among them, that switch is treated as "OFF"
 - When multiple objects are selected and a switch button is toggled, apply the change to all selected objects
+- When multiple objects are selected and the "Check Contents" button is clicked, open a single Search Window inspecting all selected spawned objects together
 
 ## Wealth Count Switch
-  - When the Wealth Count Switch is ON, the market value of stored items is counted toward colony wealth.
-  - When the Wealth Count Switch is OFF, the market value of stored items is not counted toward colony wealth.
+  - When the Wealth Count Switch is ON, the market value of stored items is counted toward colony wealth (both while spawned and while uninstalled/minified).
+  - When the Wealth Count Switch is OFF, the market value of stored items is not counted toward colony wealth (both while spawned and while uninstalled/minified).
   - Default: ON
 
 ## Refrigeration Switch
-  - When the Refrigeration Switch is ON, rotting and melting of stored items are stopped.
-  - When the Refrigeration Switch is OFF, rotting and melting of stored items start or continue.
+  - When the Refrigeration Switch is ON (and sustained by grid power), rotting and melting of stored items are stopped.
+  - When the Refrigeration Switch is OFF (or suspended due to power deficit/disconnection), rotting and melting of stored items start or continue; if uninstalled while OFF, elapsed unrefrigerated rot and temperature damage are evaluated upon reinstallation.
   - Default: ON
 
 ## Forbid Switch
@@ -108,18 +112,19 @@ This library aims to create a mod for RimWorld that provides high-capacity stora
   - Default: ON
 
 ## Checking Items in Storage
-  - The list presents currently stored items grouped by item type
-    - However, items with different attributes are treated as separate items
+  - The list presents currently stored items grouped by item type (per inspected storage core when multiple cores are selected)
+    - However, items with different attributes (material, quality, hit points, taint, biocoding, style, color, rot stage/progress bucket, meal ingredients, minified inner building, or book/readable attributes such as title, flavor, reading outcomes, mental break chance/intensity, and joy factor) are treated as separate items
   - Clicking the Check Contents button from the command palette opens the Search Window.
-  - Stored items can be searched by keyword using the keyword search
+  - Stored items can be searched by keyword using the keyword search (matching display name, defName, material, and description case-insensitively)
   - Stored items can be searched by category using the category filter
-  - If an item is stackable, allow specifying a quantity up to 1 stack in the Quantity input field
+  - If an item is stackable, allow specifying a quantity up to 1 stack in the Quantity input field (clamped to `min(stackLimit, availableCount)`)
     - If left empty or set to 0, 1 stack is retrieved
-  - Enable the following button only when an item is selected from the list:
+    - If an item is non-stackable (`stackLimit == 1`), the Quantity input field is disabled and fixed to `1`
+  - Enable the following button only when an item is selected from the list and has unreserved stock available (`available > 0`):
     - "Retrieve" button
-  - Enable the following button only when an item is selected from the list and the item is equippable:
+  - Enable the following button only when an item is selected from the list, has unreserved stock available (`available > 0`), and the item is equippable:
     - "Equip" button
-  - Enable the following button only when an item is selected from the list, the item is equippable as a weapon/sidearm, and either (Simple Sidearms or Simple Sidearms - Reworked) is installed:
+  - Enable the following button only when an item is selected from the list, has unreserved stock available (`available > 0`), the item is equippable as a weapon/sidearm, and either (Simple Sidearms or Simple Sidearms - Reworked) is installed:
     - "Equip as Sidearm" button
   - Clicking the "Retrieve" button spawns and ejects the selected item(s) around the object.
   - Clicking the "Equip" button opens a dropdown menu to select a colonist, and the selected colonist equips the item.

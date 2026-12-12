@@ -104,15 +104,23 @@ namespace ArchoStorage.Core
         return cached;
       }
 
-      List<MapComponent>? components = map.components;
-      if (components != null)
+      lock (MapAttachLock)
       {
-        for (int i = 0; i < components.Count; i++)
+        if (MapCache.TryGetValue(map, out cached))
         {
-          if (components[i] is MapComponent_ArchoStorageRegistry existing)
+          return cached;
+        }
+
+        List<MapComponent>? components = map.components;
+        if (components != null)
+        {
+          for (int i = 0; i < components.Count; i++)
           {
-            MapCache.AddOrUpdate(map, existing);
-            return existing;
+            if (components[i] is MapComponent_ArchoStorageRegistry existing)
+            {
+              MapCache.AddOrUpdate(map, existing);
+              return existing;
+            }
           }
         }
       }
@@ -292,46 +300,6 @@ namespace ArchoStorage.Core
     /// ArchoStorage buildings on this map.
     /// </summary>
     public IReadOnlyList<Building_ArchoStorage> GetSpawnedBuildingsSnapshot() => _spawnedSnapshot;
-
-    /// <summary>
-    /// Returns a newly copied list of all currently spawned ArchoStorage buildings on this map.
-    /// </summary>
-    public List<Building_ArchoStorage> GetSpawnedBuildings()
-    {
-      Building_ArchoStorage[] snapshot = _spawnedSnapshot;
-      var list = new List<Building_ArchoStorage>(snapshot.Length);
-      for (int i = 0; i < snapshot.Length; i++)
-      {
-        Building_ArchoStorage b = snapshot[i];
-        if (b != null && b.Spawned && !b.Destroyed)
-        {
-          list.Add(b);
-        }
-      }
-
-      return list;
-    }
-
-    /// <summary>
-    /// Computes the total market value of all spawned ArchoStorage buildings
-    /// that currently have their Wealth Count switch enabled, in O(B) lock-free time
-    /// where B is the number of ArchoStorage buildings on the map.
-    /// </summary>
-    public float GetTotalSpawnedTrackedWealth()
-    {
-      double total = 0d;
-      Building_ArchoStorage[] snapshot = _spawnedSnapshot;
-      for (int i = 0; i < snapshot.Length; i++)
-      {
-        Building_ArchoStorage b = snapshot[i];
-        if (b != null && b.Spawned && !b.Destroyed && b.WealthCountEnabled)
-        {
-          total += b.Catalog.TotalMarketValue;
-        }
-      }
-
-      return total > float.MaxValue ? float.MaxValue : (float)total;
-    }
 
     /// <summary>
     /// Computes the total market value of all spawned, unfogged ArchoStorage buildings

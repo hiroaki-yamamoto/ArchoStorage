@@ -1,4 +1,4 @@
-using System.Reflection;
+using System.Runtime.CompilerServices;
 using ArchoStorage.Domain;
 using RimWorld;
 using UnityEngine;
@@ -12,23 +12,29 @@ namespace ArchoStorage.Core
   /// </summary>
   public static class ItemGroupKeyFactory
   {
-    private static readonly FieldInfo? ResearchDoerValuesField =
-      typeof(ReadingOutcomeDoerGainResearch).GetField("values", BindingFlags.Instance | BindingFlags.NonPublic);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "values")]
+    private static extern ref Dictionary<ResearchProjectDef, float>? GetResearchDoerValues(
+      ReadingOutcomeDoerGainResearch doer);
 
-    private static readonly FieldInfo? QuestDoerHasQuestField =
-      typeof(BookOutcomeDoer_GiveQuest).GetField("hasQuest", BindingFlags.Instance | BindingFlags.NonPublic);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "hasQuest")]
+    private static extern ref bool GetQuestDoerHasQuest(
+      BookOutcomeDoer_GiveQuest doer);
 
-    private static readonly FieldInfo? QuestDoerQuestDefField =
-      typeof(BookOutcomeDoer_GiveQuest).GetField("questDef", BindingFlags.Instance | BindingFlags.NonPublic);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "questDef")]
+    private static extern ref QuestScriptDef? GetQuestDoerQuestDef(
+      BookOutcomeDoer_GiveQuest doer);
 
-    private static readonly FieldInfo? QuestDoerQuestField =
-      typeof(BookOutcomeDoer_GiveQuest).GetField("quest", BindingFlags.Instance | BindingFlags.NonPublic);
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "quest")]
+    private static extern ref Quest? GetQuestDoerQuest(
+      BookOutcomeDoer_GiveQuest doer);
+
     /// <summary>
     /// Creates an <see cref="ItemGroupKey"/> capturing all gameplay-relevant attributes
     /// of <paramref name="thing"/>.
     /// </summary>
     /// <param name="thing">RimWorld thing to classify.</param>
     /// <returns>Canonical group key.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="thing"/> is null.</exception>
     public static ItemGroupKey Create(Thing thing)
     {
       if (thing == null)
@@ -209,7 +215,6 @@ namespace ArchoStorage.Core
       IEnumerable<ReadingOutcomeDoer>? doers = readable?.Doers;
       if (doers != null)
       {
-        doerSignatures = new List<string>();
         foreach (ReadingOutcomeDoer doer in doers)
         {
           if (doer == null)
@@ -217,6 +222,7 @@ namespace ArchoStorage.Core
             continue;
           }
 
+          doerSignatures ??= new List<string>();
           doerSignatures.Add(BuildDoerSignature(doer));
         }
       }
@@ -239,25 +245,39 @@ namespace ArchoStorage.Core
         return FormatDefFloatDictionary(typeName, skillDoer.Values);
       }
 
-      if (doer is ReadingOutcomeDoerGainResearch researchDoer
-        && ResearchDoerValuesField?.GetValue(researchDoer) is Dictionary<ResearchProjectDef, float> researchValues)
+      if (doer is ReadingOutcomeDoerGainResearch researchDoer)
       {
-        return FormatDefFloatDictionary(typeName, researchValues);
+        try
+        {
+          Dictionary<ResearchProjectDef, float>? researchValues = GetResearchDoerValues(researchDoer);
+          return FormatDefFloatDictionary(typeName, researchValues);
+        }
+        catch (MissingFieldException)
+        {
+          return FormatFallbackDoer(typeName, researchDoer);
+        }
       }
 
-      if (doer is BookOutcomeDoer_GiveQuest questDoer
-        && QuestDoerHasQuestField?.GetValue(questDoer) is bool hasQuest)
+      if (doer is BookOutcomeDoer_GiveQuest questDoer)
       {
-        var questDef = QuestDoerQuestDefField?.GetValue(questDoer) as QuestScriptDef;
-        bool questGiven = QuestDoerQuestField?.GetValue(questDoer) != null;
-        return string.Concat(
-          typeName,
-          ":",
-          hasQuest ? "1" : "0",
-          ":",
-          questDef?.defName ?? string.Empty,
-          ":",
-          questGiven ? "1" : "0");
+        try
+        {
+          bool hasQuest = GetQuestDoerHasQuest(questDoer);
+          QuestScriptDef? questDef = GetQuestDoerQuestDef(questDoer);
+          bool questGiven = GetQuestDoerQuest(questDoer) != null;
+          return string.Concat(
+            typeName,
+            ":",
+            hasQuest ? "1" : "0",
+            ":",
+            questDef?.defName ?? string.Empty,
+            ":",
+            questGiven ? "1" : "0");
+        }
+        catch (MissingFieldException)
+        {
+          return FormatFallbackDoer(typeName, questDoer);
+        }
       }
 
       if (doer is BookOutcomeDoer bookDoer)
@@ -270,8 +290,34 @@ namespace ArchoStorage.Core
 
     private static string FormatDefFloatDictionary<TDef>(
       string typeName,
+      Dictionary<TDef, float>? entries) where TDef : Def
+    {
+      if (entries == null || entries.Count == 0)
+      {
+        return BookAttributeSignatureBuilder.FormatNamedFloatEntries(typeName, null);
+      }
+
+      var list = new List<(string Key, float Value)>(entries.Count);
+      foreach (KeyValuePair<TDef, float> kvp in entries)
+      {
+        if (kvp.Key != null)
+        {
+          list.Add((kvp.Key.defName, kvp.Value));
+        }
+      }
+
+      return BookAttributeSignatureBuilder.FormatNamedFloatEntries(typeName, list);
+    }
+
+    private static string FormatDefFloatDictionary<TDef>(
+      string typeName,
       IEnumerable<KeyValuePair<TDef, float>>? entries) where TDef : Def
     {
+      if (entries is Dictionary<TDef, float> dict)
+      {
+        return FormatDefFloatDictionary(typeName, dict);
+      }
+
       if (entries == null)
       {
         return BookAttributeSignatureBuilder.FormatNamedFloatEntries(typeName, null);

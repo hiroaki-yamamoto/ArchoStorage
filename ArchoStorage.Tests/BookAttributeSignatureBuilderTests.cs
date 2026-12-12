@@ -169,5 +169,16 @@ namespace ArchoStorage.Tests
         Assert.AreEqual(expected, actual);
       });
     }
+
+    [TestMethod]
+    public void ItemGroupKeyFactory_UsesUnsafeAccessorInsteadOfReflection()
+    {
+      string source = File.ReadAllText(
+        TestFileLocator.FindModFile("ArchoStorage", "Core", "ItemGroupKeyFactory.cs"));
+
+      Assert.IsFalse(source.Contains("using System.Reflection;", StringComparison.Ordinal));
+      Assert.IsFalse(source.Contains("FieldInfo", StringComparison.Ordinal));
+      Assert.IsTrue(source.Contains("[UnsafeAccessor(", StringComparison.Ordinal));
+    }
   }
 }

@@ -438,21 +438,37 @@ namespace ArchoStorage.Patches
     public static void StartCarryThing_Postfix(TargetIndex haulableInd, ref Toil __result)
       => WrapPickupToil(ref __result, haulableInd);
 
+    /// <summary>
+    /// Wraps <see cref="Toils_Ingest.PickupIngestible"/> to release virtual reservations and
+    /// substitute an equivalent live stored stack if the original stack was merged or consumed.
+    /// </summary>
     [HarmonyPatch(typeof(Toils_Ingest), nameof(Toils_Ingest.PickupIngestible), typeof(TargetIndex), typeof(Pawn))]
     [HarmonyPostfix]
     public static void PickupIngestible_Postfix(TargetIndex ind, ref Toil __result)
       => WrapPickupToil(ref __result, ind);
 
+    /// <summary>
+    /// Wraps <see cref="Toils_Tend.PickupMedicine"/> to release virtual reservations and
+    /// substitute an equivalent live stored stack if the original stack was merged or consumed.
+    /// </summary>
     [HarmonyPatch(typeof(Toils_Tend), nameof(Toils_Tend.PickupMedicine), typeof(TargetIndex), typeof(Pawn))]
     [HarmonyPostfix]
     public static void PickupMedicine_Postfix(TargetIndex ind, ref Toil __result)
       => WrapPickupToil(ref __result, ind);
 
+    /// <summary>
+    /// Wraps <see cref="Toils_Haul.TakeToInventory(TargetIndex, int)"/> to release virtual
+    /// reservations and substitute an equivalent live stored stack if needed.
+    /// </summary>
     [HarmonyPatch(typeof(Toils_Haul), nameof(Toils_Haul.TakeToInventory), typeof(TargetIndex), typeof(int))]
     [HarmonyPostfix]
     public static void TakeToInventoryInt_Postfix(TargetIndex ind, ref Toil __result)
       => WrapPickupToil(ref __result, ind);
 
+    /// <summary>
+    /// Wraps <see cref="Toils_Haul.TakeToInventory(TargetIndex, Func{int})"/> to release virtual
+    /// reservations and substitute an equivalent live stored stack if needed.
+    /// </summary>
     [HarmonyPatch(typeof(Toils_Haul), nameof(Toils_Haul.TakeToInventory), typeof(TargetIndex), typeof(Func<int>))]
     [HarmonyPostfix]
     public static void TakeToInventoryFunc_Postfix(TargetIndex ind, ref Toil __result)
@@ -484,38 +500,66 @@ namespace ArchoStorage.Patches
             }
             else if ((targetThing.Destroyed || !targetThing.Spawned) && targetThing.def != null)
             {
-              // If the specific target stack was merged or taken while walking, substitute an equivalent live stack nearby.
-              MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.TryGetExistingForMap(actor.Map);
-              if (registry != null && registry.HasSpawnedBuildings)
-              {
-                ItemGroupKey key = ItemGroupKeyFactory.Create(targetThing);
-                IReadOnlyList<Building_ArchoStorage> buildings = registry.GetSpawnedBuildingsSnapshot();
-                for (int i = 0; i < buildings.Count; i++)
-                {
-                  Building_ArchoStorage b = buildings[i];
-                  if (b == null || !b.Spawned || b.Destroyed)
-                  {
-                    continue;
-                  }
-
-                  if (b.Position.AdjacentTo8WayOrInside(actor.Position) || actor.Position.DistanceToSquared(b.Position) <= 16f)
-                  {
-                    Thing? replacement = b.FindAvailableItemForJob(key);
-                    if (replacement != null)
-                    {
-                      b.Catalog.ReleaseReservation(curJob.loadID);
-                      curJob.SetTarget(targetInd, replacement);
-                      break;
-                    }
-                  }
-                }
-              }
+              TrySubstituteStoredStack(actor, curJob, targetInd, targetThing);
             }
           }
         }
 
         originalInit?.Invoke();
       };
+    }
+
+    private static void TrySubstituteStoredStack(
+      Pawn actor,
+      Job curJob,
+      TargetIndex targetInd,
+      Thing originalTarget)
+    {
+      MapComponent_ArchoStorageRegistry? registry = MapComponent_ArchoStorageRegistry.TryGetExistingForMap(actor.Map);
+      if (registry == null || !registry.HasSpawnedBuildings)
+      {
+        return;
+      }
+
+      ItemGroupKey key = ItemGroupKeyFactory.Create(originalTarget);
+
+      // O(1) direct lookup at the target item's last known cell before falling back to nearby scan.
+      if (originalTarget.Position.IsValid)
+      {
+        Building_ArchoStorage? directStorage = registry.TryGetStorageAtCell(originalTarget.Position);
+        if (directStorage != null && directStorage.Spawned && !directStorage.Destroyed)
+        {
+          Thing? directReplacement = directStorage.FindAvailableItemForJob(key);
+          if (directReplacement != null)
+          {
+            directStorage.Catalog.ReleaseReservation(curJob.loadID);
+            curJob.SetTarget(targetInd, directReplacement);
+            return;
+          }
+        }
+      }
+
+      IReadOnlyList<Building_ArchoStorage> buildings = registry.GetSpawnedBuildingsSnapshot();
+      for (int i = 0; i < buildings.Count; i++)
+      {
+        Building_ArchoStorage b = buildings[i];
+        if (b == null || !b.Spawned || b.Destroyed)
+        {
+          continue;
+        }
+
+        if (b.OccupiedRect().ExpandedBy(1).Contains(actor.Position)
+          || actor.Position.DistanceToSquared(b.Position) <= 16f)
+        {
+          Thing? replacement = b.FindAvailableItemForJob(key);
+          if (replacement != null)
+          {
+            b.Catalog.ReleaseReservation(curJob.loadID);
+            curJob.SetTarget(targetInd, replacement);
+            return;
+          }
+        }
+      }
     }
 
     private static long ResolveReserveQuantity(Job job, Thing targetThing, int stackCount)
