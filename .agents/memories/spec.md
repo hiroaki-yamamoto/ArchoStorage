@@ -220,7 +220,7 @@ To provide unlimited practical storage with full vanilla AI/bill/resource/trade/
 
 ### 3.3.2 `ItemGroupKey` Definition
 
-`ItemGroupKey` (constructed by `ItemGroupKeyFactory.Create(Thing)`) groups items by type and separates entries whenever any of the following 13 attributes differ:
+`ItemGroupKey` (constructed by `ItemGroupKeyFactory.Create(Thing)`) groups items by type and separates entries whenever any of the following 14 attributes differ:
 - `DefName` (`string`: `thing.def.defName`)
 - `StuffDefName` (`string?`: `inner.Stuff?.defName`, null if not stuffed)
 - `Quality` (`int?`: from `CompQuality` via `TryGetQuality`)
@@ -232,6 +232,7 @@ To provide unlimited practical storage with full vanilla AI/bill/resource/trade/
 - `RotStage` (`int`) & `RotBucket` (`int`: `Mathf.Clamp((int)(RotProgressPct * 20f), 0, 20)`, 5% quantization)
 - `IngredientsSignature` (`string?`: sorted comma-separated ingredient `defName`s from `CompIngredients`)
 - `InnerThingDefName` (`string?`: inner `defName` when wrapped, e.g., `MinifiedThing`)
+- `BookAttributesSignature` (`string?`: canonical length-prefixed signature from `BookAttributeSignatureBuilder` capturing `Book` title, flavor description, mental break chance/intensity, joy factor, and `CompReadable` / `BookOutcomeDoer` outcomes such as skill XP, research projects, quests, and modded doer benefits; `null` with zero allocations for non-book items)
 
 ### 3.3.3 Complexity Summary
 
@@ -378,12 +379,13 @@ Opening via **Check Contents** displays a non-pausing, draggable, resizable RimW
 | `ArchoStorageCellLayout` | Internal static helper managing physical 4-cell placement/balancing (using stack-allocated `[InlineArray(4)]` buffers for zero-allocation `2x2` ingestion), stack merging, map-cell reconciliation, visual cache cleanup, and adjacent drop-cell selection. |
 | `ArchoStorageSelectionUtility` | Shared helper collecting selected `Building_ArchoStorage` instances and evaluating combined selection states without allocations. |
 | `RimWorldItemAdapter` | `IItemAdapter<Thing>` bridging `Thing` stack counts, limits, market values, unlimited merging, and stack splitting to `StorageCatalog<Thing>`. |
-| `ItemGroupKeyFactory` | Extracts `ItemGroupKey` attributes (with a zero-list fast path for 2-ingredient meals) and classifies perishable items (`CompRottable` / `CompTemperatureDamaged`) from `Thing`s. |
+| `ItemGroupKeyFactory` | Extracts `ItemGroupKey` attributes (with a zero-list fast path for 2-ingredient meals and zero-allocation fast path for non-books) and classifies perishable items (`CompRottable` / `CompTemperatureDamaged`) from `Thing`s. |
+| `BookAttributeSignatureBuilder` | Builds canonical, collision-free, order-independent signatures for `Book` and `CompReadable` attributes. |
 | `Command_ArchoToggle` | Custom `Command_Toggle` implementing mixed-state ("treated as OFF") display and single-shot synchronized bulk toggle across multi-selected cores. |
 | `CompArchoGlower` / `CompProperties_ArchoGlower` | `CompGlower` subclass emitting cyan glow only while the parent core is spawned and actively refrigerating. |
 | `MapComponent_ArchoStorageRegistry` | Per-map registry maintaining a `Volatile`-synchronized $O(1)$ lock-free `_storageByCell` lookup grid, side-effect-free `TryGetExistingForMap`, `_spawnedSnapshot`, `GetTotalSpawnedTrackedWealth()`, debounced `MapAccountingCoordinator` ticking, and post-load `FinalizeInit()` reconciliation. |
 | `StorageCatalog<TItem>` | Thread-safe, $O(1)$-indexed catalog (`Dictionary<ItemGroupKey, Bucket>`, reverse index `_itemKeys`, and `ItemIndices` swap-with-last); exposes lock-free `TotalItemCount`, `TotalMarketValue`, `DistinctGroupCount`, `PerishableGroupCount`, `HasActiveReservations`, `Version`, and `StructureVersion`, atomic `GetAvailableCountForJob`, allocation-free `TryCopyBucketItems` and `FillEvenCellCounts`, and `VirtualReservation` management. |
-| `ItemGroupKey` | Immutable `readonly struct` (`IEquatable<ItemGroupKey>`) with precomputed hash capturing 13 gameplay-relevant item attributes. |
+| `ItemGroupKey` | Immutable `readonly struct` (`IEquatable<ItemGroupKey>`) with precomputed hash capturing 14 gameplay-relevant item attributes. |
 | `VirtualReservation` | Immutable `readonly struct` (`IEquatable<VirtualReservation>` with `==`/`!=`) tracking `(JobId, PawnId, Key, Quantity)` claims on stored buckets. |
 | `RefrigerationController` | Thread-safe state machine encoding `(_switchEnabled, _isRefrigerating)` in an atomic bitmask for lock-free reads, atomic `TrySetSwitchEnabled`, fixed `1,200 W` demand, and anti-oscillation brownout hysteresis. |
 | `MapAccountingCoordinator` | Thread-safe, lock-free-fast-path debouncer batching `WealthWatcher` and `ResourceCounter` flushes (`DefaultCooldownTicks = 120`) and filtering transfer vs. destruction wealth events. |
@@ -433,7 +435,8 @@ On `Scribe.mode == LoadSaveMode.PostLoadInit`:
 Pure C# domain, policy, and compiler logic is decoupled from RimWorld runtime dependencies and verified via `dotnet test` (`Microsoft.Testing.Platform`, MSTest 4.5.3, CI in `.github/workflows/test.yml`, 66 tests across 11 test classes):
 - `BuildingStatPolicyTests`: Verifies `MaxHitPoints` hiding policy and validates `Buildings_ArchoStorage.xml` attributes (`thingClass`, `useHitPoints = false`, no `MaxHitPoints`/`damageData`, allows `Buildings`, disallows `Plants` and `ArchoStorage_Core`).
 - `DynamicStackLimitCoordinatorTests`: Verifies no-op within limit, elevation/restoration, nested scope depth tracking, and 16-thread concurrency safety.
-- `ItemGroupKeyTests`: Identical items group together; differing stuff, quality, hit points, taint, biocoding, style, color, rot, ingredients, or inner building produce distinct keys.
+- `BookAttributeSignatureBuilderTests`: Verifies canonical signature generation, order independence, `-0f`/`NaN` normalization, delimiter collision safety, and concurrency safety.
+- `ItemGroupKeyTests`: Identical items group together; differing stuff, quality, hit points, taint, biocoding, style, color, rot, ingredients, inner building, or book attributes produce distinct keys.
 - `MapAccountingCoordinatorTests`: Verifies wealth recount event filtering (`TransferOrMutate` vs. `PerishedOrDestroyed`), 120-tick cooldown batching, immediate flush cooldown reset, and concurrent request/flush consistency.
 - `MultiSelectSwitchTests`: Mixed states `[true, false]` evaluate to `false` ("OFF") and toggle all targets to `true`; `[true, true]` evaluates to `true` and toggles all to `false`, including allocation-free generic overloads.
 - `QuantityResolverTests`: Empty/0 resolves to 1 stack (`min(stackLimit, available)`); non-stackable clamps to 1; values above 1 stack clamp properly; `SanitizeNumericInput` fast path and long input handling.

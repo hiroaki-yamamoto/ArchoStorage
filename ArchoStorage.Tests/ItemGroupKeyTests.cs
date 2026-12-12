@@ -108,5 +108,54 @@ namespace ArchoStorage.Tests
       Assert.AreNotEqual(def1, constructed);
       Assert.AreNotEqual(constructed, def1);
     }
+
+    [TestMethod]
+    public void BooksWithDifferingAttributes_ProduceDistinctKeysAndSeparateCatalogBuckets()
+    {
+      string? textbook1Sig = BookAttributeSignatureBuilder.Build(
+        "Marksman Manual",
+        "Teaches shooting.",
+        mentalBreakChancePerHour: 0f,
+        joyFactor: 1f,
+        mentalBreakIntensity: 1,
+        doerSignatures: new[]
+        {
+          BookAttributeSignatureBuilder.FormatNamedFloatEntries(
+            "RimWorld.BookOutcomeDoerGainSkillExp",
+            new[] { ("Shooting", 0.1f) })
+        });
+
+      string? textbook2Sig = BookAttributeSignatureBuilder.Build(
+        "Chef's Guide",
+        "Teaches cooking.",
+        mentalBreakChancePerHour: 0f,
+        joyFactor: 1f,
+        mentalBreakIntensity: 1,
+        doerSignatures: new[]
+        {
+          BookAttributeSignatureBuilder.FormatNamedFloatEntries(
+            "RimWorld.BookOutcomeDoerGainSkillExp",
+            new[] { ("Cooking", 0.1f) })
+        });
+
+      var textbook1Key = new ItemGroupKey("TextBook", quality: 2, hitPoints: 60, bookAttributesSignature: textbook1Sig);
+      var textbook1KeyCopy = new ItemGroupKey("TextBook", quality: 2, hitPoints: 60, bookAttributesSignature: textbook1Sig);
+      var textbook2Key = new ItemGroupKey("TextBook", quality: 2, hitPoints: 60, bookAttributesSignature: textbook2Sig);
+
+      Assert.AreEqual(textbook1Key, textbook1KeyCopy);
+      Assert.AreEqual(textbook1Key.GetHashCode(), textbook1KeyCopy.GetHashCode());
+      Assert.AreNotEqual(textbook1Key, textbook2Key);
+
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var book1 = new FakeItem("TextBook", 1, 1, 160.0);
+      var book2 = new FakeItem("TextBook", 1, 1, 160.0);
+      Assert.IsTrue(catalog.RegisterPlacedItem(book1, textbook1Key, isPerishable: false));
+      Assert.IsTrue(catalog.RegisterPlacedItem(book2, textbook2Key, isPerishable: false));
+
+      Assert.AreEqual(2, catalog.DistinctGroupCount);
+      Assert.AreEqual(2L, catalog.TotalItemCount);
+      IReadOnlyList<StorageBucketSnapshot<FakeItem>> snapshots = catalog.GetSnapshots();
+      Assert.HasCount(2, snapshots);
+    }
   }
 }

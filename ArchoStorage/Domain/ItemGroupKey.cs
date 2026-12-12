@@ -24,6 +24,7 @@ namespace ArchoStorage.Domain
     /// <param name="rotBucket">Quantized rot progress bucket for perishable items.</param>
     /// <param name="ingredientsSignature">Canonical sorted ingredient defNames, if applicable.</param>
     /// <param name="innerThingDefName">Inner ThingDef defName if minified or wrapped.</param>
+    /// <param name="bookAttributesSignature">Canonical book/readable attributes signature, if applicable.</param>
     public ItemGroupKey(
       string defName,
       string? stuffDefName = null,
@@ -37,7 +38,8 @@ namespace ArchoStorage.Domain
       int rotStage = 0,
       int rotBucket = 0,
       string? ingredientsSignature = null,
-      string? innerThingDefName = null)
+      string? innerThingDefName = null,
+      string? bookAttributesSignature = null)
     {
       DefName = defName ?? throw new ArgumentNullException(nameof(defName));
       StuffDefName = stuffDefName;
@@ -52,6 +54,7 @@ namespace ArchoStorage.Domain
       RotBucket = rotBucket;
       IngredientsSignature = ingredientsSignature;
       InnerThingDefName = innerThingDefName;
+      BookAttributesSignature = bookAttributesSignature;
       _hashCode = ComputeHashCode(
         DefName,
         StuffDefName,
@@ -65,7 +68,8 @@ namespace ArchoStorage.Domain
         RotStage,
         RotBucket,
         IngredientsSignature,
-        InnerThingDefName);
+        InnerThingDefName,
+        BookAttributesSignature);
     }
 
     /// <summary>Primary ThingDef defName.</summary>
@@ -107,6 +111,9 @@ namespace ArchoStorage.Domain
     /// <summary>Inner ThingDef defName when the item wraps another (e.g., MinifiedThing).</summary>
     public string? InnerThingDefName { get; }
 
+    /// <summary>Canonical readable/book attribute signature (title, skills, research, mental break, quest).</summary>
+    public string? BookAttributesSignature { get; }
+
     /// <inheritdoc />
     public bool Equals(ItemGroupKey other)
     {
@@ -123,7 +130,8 @@ namespace ArchoStorage.Domain
         && string.Equals(BiocodedPawnId, other.BiocodedPawnId, StringComparison.Ordinal)
         && string.Equals(StyleDefName, other.StyleDefName, StringComparison.Ordinal)
         && string.Equals(IngredientsSignature, other.IngredientsSignature, StringComparison.Ordinal)
-        && string.Equals(InnerThingDefName, other.InnerThingDefName, StringComparison.Ordinal);
+        && string.Equals(InnerThingDefName, other.InnerThingDefName, StringComparison.Ordinal)
+        && string.Equals(BookAttributesSignature, other.BookAttributesSignature, StringComparison.Ordinal);
     }
 
     /// <inheritdoc />
@@ -148,7 +156,8 @@ namespace ArchoStorage.Domain
       int rotStage,
       int rotBucket,
       string? ingredientsSignature,
-      string? innerThingDefName)
+      string? innerThingDefName,
+      string? bookAttributesSignature)
     {
       var hash = new HashCode();
       hash.Add(defName, StringComparer.Ordinal);
@@ -164,6 +173,7 @@ namespace ArchoStorage.Domain
       hash.Add(rotBucket);
       hash.Add(ingredientsSignature, StringComparer.Ordinal);
       hash.Add(innerThingDefName, StringComparer.Ordinal);
+      hash.Add(bookAttributesSignature, StringComparer.Ordinal);
       return hash.ToHashCode();
     }
 

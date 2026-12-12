@@ -1,3 +1,4 @@
+using System.Reflection;
 using ArchoStorage.Domain;
 using RimWorld;
 using UnityEngine;
@@ -11,6 +12,17 @@ namespace ArchoStorage.Core
   /// </summary>
   public static class ItemGroupKeyFactory
   {
+    private static readonly FieldInfo? ResearchDoerValuesField =
+      typeof(ReadingOutcomeDoerGainResearch).GetField("values", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private static readonly FieldInfo? QuestDoerHasQuestField =
+      typeof(BookOutcomeDoer_GiveQuest).GetField("hasQuest", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private static readonly FieldInfo? QuestDoerQuestDefField =
+      typeof(BookOutcomeDoer_GiveQuest).GetField("questDef", BindingFlags.Instance | BindingFlags.NonPublic);
+
+    private static readonly FieldInfo? QuestDoerQuestField =
+      typeof(BookOutcomeDoer_GiveQuest).GetField("quest", BindingFlags.Instance | BindingFlags.NonPublic);
     /// <summary>
     /// Creates an <see cref="ItemGroupKey"/> capturing all gameplay-relevant attributes
     /// of <paramref name="thing"/>.
@@ -75,6 +87,10 @@ namespace ArchoStorage.Core
       string? innerDefName = isWrapped ? inner.def?.defName : null;
       ThingDef? stuff = inner.Stuff ?? (isWrapped ? thing.Stuff : null);
 
+      Book? book = inner as Book ?? (isWrapped ? thing as Book : null);
+      CompReadable? readable = book?.BookComp ?? TryGetComp<CompReadable>(thing, inner, isWrapped);
+      string? bookAttributesSig = BuildBookAttributesSignature(book, readable);
+
       return new ItemGroupKey(
         defName: thing.def.defName,
         stuffDefName: stuff?.defName,
@@ -88,7 +104,8 @@ namespace ArchoStorage.Core
         rotStage: rotStage,
         rotBucket: rotBucket,
         ingredientsSignature: ingredientsSig,
-        innerThingDefName: innerDefName);
+        innerThingDefName: innerDefName,
+        bookAttributesSignature: bookAttributesSig);
     }
 
     /// <summary>
@@ -173,6 +190,121 @@ namespace ArchoStorage.Core
 
       names.Sort(StringComparer.Ordinal);
       return string.Join(",", names);
+    }
+
+    private static string? BuildBookAttributesSignature(Book? book, CompReadable? readable)
+    {
+      if (book == null && readable == null)
+      {
+        return null;
+      }
+
+      string? title = book != null ? (book.LabelNoParenthesis ?? book.Title) : null;
+      string? flavor = book?.FlavorUI;
+      float? mentalBreakChance = book?.MentalBreakChancePerHour;
+      float? joyFactor = book?.JoyFactor;
+      int? mentalBreakIntensity = readable?.Props != null ? (int)readable.Props.mentalBreakIntensity : null;
+
+      List<string>? doerSignatures = null;
+      IEnumerable<ReadingOutcomeDoer>? doers = readable?.Doers;
+      if (doers != null)
+      {
+        doerSignatures = new List<string>();
+        foreach (ReadingOutcomeDoer doer in doers)
+        {
+          if (doer == null)
+          {
+            continue;
+          }
+
+          doerSignatures.Add(BuildDoerSignature(doer));
+        }
+      }
+
+      return BookAttributeSignatureBuilder.Build(
+        title,
+        flavor,
+        mentalBreakChance,
+        joyFactor,
+        mentalBreakIntensity,
+        doerSignatures);
+    }
+
+    private static string BuildDoerSignature(ReadingOutcomeDoer doer)
+    {
+      string typeName = doer.GetType().FullName ?? doer.GetType().Name;
+
+      if (doer is BookOutcomeDoerGainSkillExp skillDoer)
+      {
+        return FormatDefFloatDictionary(typeName, skillDoer.Values);
+      }
+
+      if (doer is ReadingOutcomeDoerGainResearch researchDoer
+        && ResearchDoerValuesField?.GetValue(researchDoer) is Dictionary<ResearchProjectDef, float> researchValues)
+      {
+        return FormatDefFloatDictionary(typeName, researchValues);
+      }
+
+      if (doer is BookOutcomeDoer_GiveQuest questDoer
+        && QuestDoerHasQuestField?.GetValue(questDoer) is bool hasQuest)
+      {
+        var questDef = QuestDoerQuestDefField?.GetValue(questDoer) as QuestScriptDef;
+        bool questGiven = QuestDoerQuestField?.GetValue(questDoer) != null;
+        return string.Concat(
+          typeName,
+          ":",
+          hasQuest ? "1" : "0",
+          ":",
+          questDef?.defName ?? string.Empty,
+          ":",
+          questGiven ? "1" : "0");
+      }
+
+      if (doer is BookOutcomeDoer bookDoer)
+      {
+        return FormatFallbackDoer(typeName, bookDoer);
+      }
+
+      return typeName;
+    }
+
+    private static string FormatDefFloatDictionary<TDef>(
+      string typeName,
+      IEnumerable<KeyValuePair<TDef, float>>? entries) where TDef : Def
+    {
+      if (entries == null)
+      {
+        return BookAttributeSignatureBuilder.FormatNamedFloatEntries(typeName, null);
+      }
+
+      int capacity = entries is IReadOnlyCollection<KeyValuePair<TDef, float>> col ? col.Count : 2;
+      var list = new List<(string Key, float Value)>(capacity);
+      foreach (KeyValuePair<TDef, float> kvp in entries)
+      {
+        if (kvp.Key != null)
+        {
+          list.Add((kvp.Key.defName, kvp.Value));
+        }
+      }
+
+      return BookAttributeSignatureBuilder.FormatNamedFloatEntries(typeName, list);
+    }
+
+    private static string FormatFallbackDoer(string typeName, BookOutcomeDoer bookDoer)
+    {
+      string? benefits = null;
+      try
+      {
+        benefits = bookDoer.GetBenefitsString();
+      }
+      catch
+      {
+        // Guard against third-party modded BookOutcomeDoer implementations that assume a live reader.
+      }
+
+      return string.IsNullOrEmpty(benefits)
+        ? typeName
+        : string.Concat(typeName, ":", benefits);
     }
   }
 }
