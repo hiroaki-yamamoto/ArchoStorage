@@ -71,6 +71,11 @@ namespace ArchoStorage.Tests
         return true;
       }
 
+      public static bool EquipFail(FakePawn p, FakeWeapon w)
+      {
+        return false;
+      }
+
       public static void Equip2(FakePawn p, FakeWeapon w)
       {
         p.LastEquipped = w;
@@ -126,6 +131,32 @@ namespace ArchoStorage.Tests
 
       MethodInfo? invalid = typeof(FakeSidearmsApi).GetMethod(nameof(FakeSidearmsApi.InvalidEquip));
       Assert.IsNull(SidearmDelegateCompiler.TryCompileEquipWeapon<FakePawn, FakeWeapon>(invalid));
+    }
+
+    [TestMethod]
+    public void TryCompileEquipWeaponFunc_PreservesBoolReturnAndReturnsTrueForVoid()
+    {
+      var weapon = new FakeWeapon(new FakeDef("Gun_Pistol", allowed: true));
+
+      MethodInfo? voidMethod = typeof(FakeSidearmsApi).GetMethod(nameof(FakeSidearmsApi.Equip4));
+      Func<FakePawn, FakeWeapon, bool>? voidFunc =
+        SidearmDelegateCompiler.TryCompileEquipWeaponFunc<FakePawn, FakeWeapon>(voidMethod);
+      Assert.IsNotNull(voidFunc);
+      var p1 = new FakePawn("P1");
+      Assert.IsTrue(voidFunc(p1, weapon));
+      Assert.AreSame(weapon, p1.LastEquipped);
+
+      MethodInfo? trueMethod = typeof(FakeSidearmsApi).GetMethod(nameof(FakeSidearmsApi.Equip3));
+      Func<FakePawn, FakeWeapon, bool>? trueFunc =
+        SidearmDelegateCompiler.TryCompileEquipWeaponFunc<FakePawn, FakeWeapon>(trueMethod);
+      Assert.IsNotNull(trueFunc);
+      Assert.IsTrue(trueFunc(new FakePawn("P2"), weapon));
+
+      MethodInfo? falseMethod = typeof(FakeSidearmsApi).GetMethod(nameof(FakeSidearmsApi.EquipFail));
+      Func<FakePawn, FakeWeapon, bool>? falseFunc =
+        SidearmDelegateCompiler.TryCompileEquipWeaponFunc<FakePawn, FakeWeapon>(falseMethod);
+      Assert.IsNotNull(falseFunc);
+      Assert.IsFalse(falseFunc(new FakePawn("P3"), weapon));
     }
 
     [TestMethod]

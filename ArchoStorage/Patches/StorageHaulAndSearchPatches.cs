@@ -268,7 +268,7 @@ namespace ArchoStorage.Patches
         {
           if (job != null)
           {
-            storage.Catalog.ReleaseReservation(job.loadID);
+            storage.Catalog.ReleaseReservation(job.loadID, storage.GetOrCreateItemKey(target.Thing));
           }
 
           return StorageOwnershipPolicy.ShouldForwardReservationReleaseToVanilla(
@@ -286,7 +286,13 @@ namespace ArchoStorage.Patches
               return true;
             }
 
-            long released = ReleaseReservationAcrossBuildings(registry, job.loadID);
+            long released = target.Thing.def != null
+              ? ReleaseReservationForKeyAcrossBuildings(registry, job.loadID, ItemGroupKeyFactory.Create(target.Thing))
+              : 0L;
+            if (released == 0L)
+            {
+              released = ReleaseReservationAcrossBuildings(registry, job.loadID);
+            }
             return StorageOwnershipPolicy.ShouldForwardReservationReleaseToVanilla(
               hasVanillaReservation: false,
               isArchoStorageManagedTarget: released > 0);
@@ -369,6 +375,30 @@ namespace ArchoStorage.Patches
       }
 
       return false;
+    }
+
+    private static long ReleaseReservationForKeyAcrossBuildings(
+      MapComponent_ArchoStorageRegistry registry,
+      int jobId,
+      ItemGroupKey key)
+    {
+      if (!registry.HasSpawnedBuildings)
+      {
+        return 0L;
+      }
+
+      long totalReleased = 0L;
+      IReadOnlyList<Building_ArchoStorage> buildings = registry.GetSpawnedBuildingsSnapshot();
+      for (int i = 0; i < buildings.Count; i++)
+      {
+        Building_ArchoStorage b = buildings[i];
+        if (b != null && b.Spawned && !b.Destroyed)
+        {
+          totalReleased += b.Catalog.ReleaseReservation(jobId, key);
+        }
+      }
+
+      return totalReleased;
     }
 
     private static long ReleaseReservationAcrossBuildings(MapComponent_ArchoStorageRegistry registry, int jobId)
@@ -496,7 +526,7 @@ namespace ArchoStorage.Patches
             if (MapComponent_ArchoStorageRegistry.TryGetOwningStorage(targetThing, actor.Map, out Building_ArchoStorage? storage)
               && storage != null)
             {
-              storage.Catalog.ReleaseReservation(curJob.loadID);
+              storage.Catalog.ReleaseReservation(curJob.loadID, storage.GetOrCreateItemKey(targetThing));
             }
             else if ((targetThing.Destroyed || !targetThing.Spawned) && targetThing.def != null)
             {
@@ -532,7 +562,7 @@ namespace ArchoStorage.Patches
           Thing? directReplacement = directStorage.FindAvailableItemForJob(key);
           if (directReplacement != null)
           {
-            directStorage.Catalog.ReleaseReservation(curJob.loadID);
+            directStorage.Catalog.ReleaseReservation(curJob.loadID, key);
             curJob.SetTarget(targetInd, directReplacement);
             return;
           }
@@ -554,7 +584,7 @@ namespace ArchoStorage.Patches
           Thing? replacement = b.FindAvailableItemForJob(key);
           if (replacement != null)
           {
-            b.Catalog.ReleaseReservation(curJob.loadID);
+            b.Catalog.ReleaseReservation(curJob.loadID, key);
             curJob.SetTarget(targetInd, replacement);
             return;
           }

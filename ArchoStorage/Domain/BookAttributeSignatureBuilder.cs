@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace ArchoStorage.Domain
@@ -59,18 +60,7 @@ namespace ArchoStorage.Domain
 
       if (entries.Count == 2)
       {
-        var first = (Key: entries[0].Key ?? string.Empty, Bits: ToCanonicalSingleBits(entries[0].Value));
-        var second = (Key: entries[1].Key ?? string.Empty, Bits: ToCanonicalSingleBits(entries[1].Value));
-        if (CompareNamedBits(first, second) > 0)
-        {
-          (first, second) = (second, first);
-        }
-
-        var sb2 = new StringBuilder(64);
-        sb2.Append(header).Append(":2");
-        AppendNamedBits(sb2, first.Key, first.Bits);
-        AppendNamedBits(sb2, second.Key, second.Bits);
-        return sb2.ToString();
+        return FormatTwoPairs(header, entries[0], entries[1]);
       }
 
       var sorted = new List<(string Key, int Bits)>(entries.Count);
@@ -80,15 +70,50 @@ namespace ArchoStorage.Domain
       }
 
       sorted.Sort(CompareNamedBits);
+      return FormatSortedPairs(header, sorted);
+    }
 
-      var sb = new StringBuilder(32 + (sorted.Count * 24));
-      sb.Append(header).Append(':').Append(sorted.Count.ToString(CultureInfo.InvariantCulture));
-      for (int i = 0; i < sorted.Count; i++)
+    /// <summary>
+    /// Allocation-friendly span overload of <see cref="FormatNamedFloatEntries(string, IReadOnlyList{ValueTuple{string, float}}?)"/>.
+    /// </summary>
+    /// <param name="header">Doer type header identifying the entry kind.</param>
+    /// <param name="entries">Named float entries to format.</param>
+    /// <returns>Canonical signature string for the entries.</returns>
+    /// <exception cref="ArgumentNullException">Thrown if <paramref name="header"/> is null.</exception>
+    [OverloadResolutionPriority(-1)]
+    public static string FormatNamedFloatEntries(
+      string header,
+      ReadOnlySpan<(string Key, float Value)> entries)
+    {
+      if (header == null)
       {
-        AppendNamedBits(sb, sorted[i].Key, sorted[i].Bits);
+        throw new ArgumentNullException(nameof(header));
       }
 
-      return sb.ToString();
+      if (entries.IsEmpty)
+      {
+        return string.Concat(header, ":0");
+      }
+
+      if (entries.Length == 1)
+      {
+        (string key, float value) = entries[0];
+        return FormatSinglePair(header, key, ToCanonicalSingleBits(value));
+      }
+
+      if (entries.Length == 2)
+      {
+        return FormatTwoPairs(header, entries[0], entries[1]);
+      }
+
+      var sorted = new List<(string Key, int Bits)>(entries.Length);
+      for (int i = 0; i < entries.Length; i++)
+      {
+        sorted.Add((entries[i].Key ?? string.Empty, ToCanonicalSingleBits(entries[i].Value)));
+      }
+
+      sorted.Sort(CompareNamedBits);
+      return FormatSortedPairs(header, sorted);
     }
 
     /// <summary>
@@ -133,7 +158,7 @@ namespace ArchoStorage.Domain
       AppendNullableInt(sb, mentalBreakIntensity);
 
       int doerCount = doerSignatures?.Count ?? 0;
-      sb.Append(doerCount.ToString(CultureInfo.InvariantCulture)).Append(';');
+      sb.Append(CultureInfo.InvariantCulture, $"{doerCount};");
       if (doerSignatures != null)
       {
         for (int i = 0; i < doerSignatures.Count; i++)
@@ -154,14 +179,40 @@ namespace ArchoStorage.Domain
       return sb.ToString();
     }
 
+    private static string FormatTwoPairs(
+      string header,
+      (string Key, float Value) a,
+      (string Key, float Value) b)
+    {
+      var first = (Key: a.Key ?? string.Empty, Bits: ToCanonicalSingleBits(a.Value));
+      var second = (Key: b.Key ?? string.Empty, Bits: ToCanonicalSingleBits(b.Value));
+      if (CompareNamedBits(first, second) > 0)
+      {
+        (first, second) = (second, first);
+      }
+
+      var sb = new StringBuilder(header.Length + first.Key.Length + second.Key.Length + 36);
+      sb.Append(header).Append(":2");
+      AppendNamedBits(sb, first.Key, first.Bits);
+      AppendNamedBits(sb, second.Key, second.Bits);
+      return sb.ToString();
+    }
+
+    private static string FormatSortedPairs(string header, List<(string Key, int Bits)> sorted)
+    {
+      var sb = new StringBuilder(header.Length + 16 + (sorted.Count * 24));
+      sb.Append(CultureInfo.InvariantCulture, $"{header}:{sorted.Count}");
+      for (int i = 0; i < sorted.Count; i++)
+      {
+        AppendNamedBits(sb, sorted[i].Key, sorted[i].Bits);
+      }
+
+      return sb.ToString();
+    }
+
     private static void AppendNamedBits(StringBuilder sb, string key, int bits)
     {
-      sb.Append('|')
-        .Append(key.Length.ToString(CultureInfo.InvariantCulture))
-        .Append(':')
-        .Append(key)
-        .Append('=')
-        .Append(bits.ToString("X8", CultureInfo.InvariantCulture));
+      sb.Append(CultureInfo.InvariantCulture, $"|{key.Length}:{key}={bits:X8}");
     }
 
     private static void AppendLengthPrefixed(StringBuilder sb, string? value)
@@ -172,10 +223,7 @@ namespace ArchoStorage.Domain
         return;
       }
 
-      sb.Append(value.Length.ToString(CultureInfo.InvariantCulture))
-        .Append(':')
-        .Append(value)
-        .Append(';');
+      sb.Append(CultureInfo.InvariantCulture, $"{value.Length}:{value};");
     }
 
     private static void AppendNullableInt(StringBuilder sb, int? value)
@@ -186,7 +234,7 @@ namespace ArchoStorage.Domain
         return;
       }
 
-      sb.Append(value.Value.ToString("X8", CultureInfo.InvariantCulture)).Append(';');
+      sb.Append(CultureInfo.InvariantCulture, $"{value.Value:X8};");
     }
 
     private static int CompareNamedBits((string Key, int Bits) left, (string Key, int Bits) right)

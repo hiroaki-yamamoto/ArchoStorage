@@ -357,6 +357,7 @@ namespace ArchoStorage.Core
       }
 
       Building_ArchoStorage?[]? grid = _storageByCell;
+      bool allocatedGrid = false;
       if (grid == null || grid.Length != totalCells)
       {
         if (value == null)
@@ -365,9 +366,32 @@ namespace ArchoStorage.Core
         }
 
         grid = new Building_ArchoStorage?[totalCells];
-        _storageByCell = grid;
+        allocatedGrid = true;
+
+        foreach (Building_ArchoStorage existing in _buildings)
+        {
+          if (existing != null && !ReferenceEquals(existing, building))
+          {
+            WriteBuildingCellsToGrid(grid, existing, existing, onlyIfOwnedBy: null);
+          }
+        }
       }
 
+      WriteBuildingCellsToGrid(grid, building, value, onlyIfOwnedBy);
+
+      if (allocatedGrid)
+      {
+        // Publish fully populated grid so concurrent lock-free readers never observe a half-initialized array.
+        _storageByCell = grid;
+      }
+    }
+
+    private void WriteBuildingCellsToGrid(
+      Building_ArchoStorage?[] grid,
+      Building_ArchoStorage building,
+      Building_ArchoStorage? value,
+      Building_ArchoStorage? onlyIfOwnedBy)
+    {
       foreach (IntVec3 cell in building.OccupiedRect())
       {
         if (!cell.InBounds(map))

@@ -97,6 +97,12 @@ namespace ArchoStorage
     /// <inheritdoc />
     protected override void ExecuteEquip(Thing extracted)
     {
+      if (CompBiocodable.IsBiocoded(extracted) && !CompBiocodable.IsBiocodedFor(extracted, pawn))
+      {
+        DropFallback(extracted);
+        return;
+      }
+
       if (extracted is Apparel apparel)
       {
         if (pawn.apparel == null || !ApparelUtility.HasPartsToWear(pawn, apparel.def))
@@ -111,7 +117,7 @@ namespace ArchoStorage
 
       if (extracted is ThingWithComps weapon)
       {
-        if (pawn.equipment == null)
+        if (pawn.equipment == null || (weapon.def.IsWeapon && pawn.WorkTagIsDisabled(WorkTags.Violent)))
         {
           DropFallback(extracted);
           return;

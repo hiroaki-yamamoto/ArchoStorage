@@ -66,7 +66,7 @@ namespace ArchoStorage.Integration
     private static volatile ReflectionSidearmBridge? _instance;
 
     private readonly bool _isModActive;
-    private readonly Action<Pawn, ThingWithComps>? _equipSpecificWeapon;
+    private readonly Func<Pawn, ThingWithComps, bool>? _equipSpecificWeapon;
     private readonly Action<Pawn, ThingWithComps>? _informMemoryAdded;
     private readonly Func<Pawn, ThingWithComps, bool>? _canCarrySidearm;
 
@@ -97,16 +97,32 @@ namespace ArchoStorage.Integration
       for (int i = 0; i < assemblies.Length; i++)
       {
         Assembly asm = assemblies[i];
-        string? asmName = asm.GetName().Name;
+        string? asmName;
+        try
+        {
+          asmName = asm.GetName().Name;
+        }
+        catch
+        {
+          continue;
+        }
+
         if (string.IsNullOrEmpty(asmName) || !ContainsOrdinalIgnoreCase(SidearmAssemblyNames, asmName))
         {
           continue;
         }
 
         activeByAssembly = true;
-        _equipSpecificWeapon ??= FindAndCompileEquipDelegate(asm);
-        _informMemoryAdded ??= FindAndCompileMemoryInformDelegate(asm);
-        _canCarrySidearm ??= FindAndCompileCanCarryDelegate(asm);
+        try
+        {
+          _equipSpecificWeapon ??= FindAndCompileEquipDelegate(asm);
+          _informMemoryAdded ??= FindAndCompileMemoryInformDelegate(asm);
+          _canCarrySidearm ??= FindAndCompileCanCarryDelegate(asm);
+        }
+        catch (Exception ex)
+        {
+          Log.Warning($"[ArchoStorage] Failed while inspecting sidearm assembly '{asmName}': {ex.Message}");
+        }
       }
 
       _isModActive = activeByModList || activeByAssembly;
@@ -184,13 +200,15 @@ namespace ArchoStorage.Integration
         return false;
       }
 
-      // Primary path: compiled delegate to Simple Sidearms equipSpecificWeapon / EquipSidearm.
+      // Primary path: compiled delegate to Simple Sidearms equipSpecificWeapon / EquipSidearm / TryEquipSidearm.
       if (_equipSpecificWeapon != null)
       {
         try
         {
-          _equipSpecificWeapon(pawn, weapon);
-          return true;
+          if (_equipSpecificWeapon(pawn, weapon))
+          {
+            return true;
+          }
         }
         catch (Exception ex)
         {
@@ -239,7 +257,7 @@ namespace ArchoStorage.Integration
       return false;
     }
 
-    private static Action<Pawn, ThingWithComps>? FindAndCompileEquipDelegate(Assembly asm)
+    private static Func<Pawn, ThingWithComps, bool>? FindAndCompileEquipDelegate(Assembly asm)
     {
       const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static;
       for (int t = 0; t < EquipTypeNames.Length; t++)
@@ -258,8 +276,8 @@ namespace ArchoStorage.Integration
             continue;
           }
 
-          Action<Pawn, ThingWithComps>? compiled =
-            SidearmDelegateCompiler.TryCompileEquipWeapon<Pawn, ThingWithComps>(methods[m]);
+          Func<Pawn, ThingWithComps, bool>? compiled =
+            SidearmDelegateCompiler.TryCompileEquipWeaponFunc<Pawn, ThingWithComps>(methods[m]);
           if (compiled != null)
           {
             return compiled;

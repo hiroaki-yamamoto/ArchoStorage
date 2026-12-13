@@ -119,17 +119,17 @@ namespace ArchoStorage.Domain
         }
         else if (previous)
         {
-          // Suspend if grid blacked out or net consumption exceeds generation.
-          if (!compPowerOn || netSurplusWatts < -0.01f)
+          // Suspend if grid blacked out, reported non-finite surplus, or net consumption exceeds generation.
+          if (!compPowerOn || float.IsNaN(netSurplusWatts) || netSurplusWatts < -0.01f)
           {
             next = false;
           }
         }
         else
         {
-          // Resume only when net surplus can absorb the full refrigeration demand
+          // Resume only when net surplus is finite and can absorb the full refrigeration demand
           // so generation strictly meets or exceeds total consumption.
-          if (netSurplusWatts >= FixedWatts)
+          if (!float.IsNaN(netSurplusWatts) && netSurplusWatts >= FixedWatts)
           {
             next = true;
           }

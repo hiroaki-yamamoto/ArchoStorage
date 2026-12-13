@@ -112,6 +112,27 @@ namespace ArchoStorage.Tests
     }
 
     [TestMethod]
+    public void FormatNamedFloatEntries_SpanOverloadMatchesListOverload()
+    {
+      (string Key, float Value)[] one = { ("Alpha", 1.5f) };
+      (string Key, float Value)[] two = { ("Beta", 2f), ("Alpha", 1f) };
+      (string Key, float Value)[] many = { ("Gamma", 3f), ("Alpha", 1f), ("Beta", 2f) };
+
+      Assert.AreEqual(
+        BookAttributeSignatureBuilder.FormatNamedFloatEntries("H", (IReadOnlyList<(string, float)>?)null),
+        BookAttributeSignatureBuilder.FormatNamedFloatEntries("H", ReadOnlySpan<(string, float)>.Empty));
+      Assert.AreEqual(
+        BookAttributeSignatureBuilder.FormatNamedFloatEntries("H", one),
+        BookAttributeSignatureBuilder.FormatNamedFloatEntries("H", one.AsSpan()));
+      Assert.AreEqual(
+        BookAttributeSignatureBuilder.FormatNamedFloatEntries("H", two),
+        BookAttributeSignatureBuilder.FormatNamedFloatEntries("H", two.AsSpan()));
+      Assert.AreEqual(
+        BookAttributeSignatureBuilder.FormatNamedFloatEntries("H", many),
+        BookAttributeSignatureBuilder.FormatNamedFloatEntries("H", many.AsSpan()));
+    }
+
+    [TestMethod]
     public void ToCanonicalSingleBits_NormalizesNegativeZeroAndNaN()
     {
       Assert.AreEqual(

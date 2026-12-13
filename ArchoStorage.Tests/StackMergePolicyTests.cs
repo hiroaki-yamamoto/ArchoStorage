@@ -161,6 +161,7 @@ namespace ArchoStorage.Tests
         TestFileLocator.FindModFile("ArchoStorage", "Patches", "TradeAndCaravanPatches.cs"));
       Assert.IsTrue(patchesSource.Contains("Thing_TryAbsorbStack_Prefix", StringComparison.Ordinal));
       Assert.IsTrue(patchesSource.Contains("Thing_TryAbsorbStack_Postfix", StringComparison.Ordinal));
+      Assert.IsTrue(patchesSource.Contains("ArchoStorageStackUtility.IsInSafeAbsorbScope", StringComparison.Ordinal));
       Assert.IsTrue(patchesSource.Contains("ArchoStorageStackUtility.IsStoredInArchoStorage", StringComparison.Ordinal));
       Assert.IsTrue(patchesSource.Contains("StackMergePolicy.CreateMergeHitPointsState", StringComparison.Ordinal));
       Assert.IsTrue(patchesSource.Contains("StackMergePolicy.TryResolveCorrectedHitPoints", StringComparison.Ordinal));

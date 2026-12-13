@@ -128,5 +128,31 @@ namespace ArchoStorage.Tests
       Assert.IsTrue(ctrl.SwitchEnabled);
       Assert.AreEqual(RefrigerationController.FixedWatts, ctrl.GetRequiredWatts());
     }
+
+    [TestMethod]
+    public void NonFiniteSurplus_SuspendsAndDoesNotResumeRefrigeration()
+    {
+      var ctrl = new RefrigerationController();
+      Assert.IsTrue(ctrl.IsRefrigerating);
+
+      bool changed = ctrl.Evaluate(
+        isSpawned: true,
+        hasPowerNet: true,
+        hasActivePowerSource: true,
+        compPowerOn: true,
+        netSurplusWatts: float.NaN);
+      Assert.IsTrue(changed);
+      Assert.IsFalse(ctrl.IsRefrigerating);
+      Assert.AreEqual(0f, ctrl.GetDesiredPowerOutput());
+
+      changed = ctrl.Evaluate(
+        isSpawned: true,
+        hasPowerNet: true,
+        hasActivePowerSource: true,
+        compPowerOn: true,
+        netSurplusWatts: float.NaN);
+      Assert.IsFalse(changed);
+      Assert.IsFalse(ctrl.IsRefrigerating);
+    }
   }
 }

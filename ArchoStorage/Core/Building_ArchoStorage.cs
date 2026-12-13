@@ -13,7 +13,6 @@ namespace ArchoStorage.Core
   /// beyond vanilla stack limits across up to 4 per-cell objects per attribute group),
   /// backed by an O(1)-indexed <see cref="StorageCatalog{TItem}"/>.
   /// </summary>
-  [StaticConstructorOnStartup]
   public sealed class Building_ArchoStorage : Building_Storage, IThingHolder, IThingHolderTickable, IThingHolderEvents<Thing>
   {
     private const int PowerEvalIntervalTicks = 120;
@@ -50,6 +49,8 @@ namespace ArchoStorage.Core
     private int _lastRotProcessedTick;
     private int _reconcilingInternalContainerDepth;
     private int _reconcilingMapCellsDepth;
+    private CompPowerTrader? _cachedPowerComp;
+    private CompArchoGlower? _cachedGlowerComp;
 
     /// <summary>
     /// Initializes a new <see cref="Building_ArchoStorage"/>.
@@ -220,6 +221,7 @@ namespace ArchoStorage.Core
     public override void Destroy(DestroyMode mode = DestroyMode.Vanish)
     {
       Map? previousMap = Map;
+      bool wasSpawned = Spawned;
       _catalog.ClearAllReservations();
 
       if (mode == DestroyMode.Deconstruct)
@@ -235,7 +237,12 @@ namespace ArchoStorage.Core
 
       MapComponent_ArchoStorageRegistry.TryGetExistingForMap(previousMap)?.Unregister(this);
       base.Destroy(mode);
-      NotifyMapAccountingChanged(previousMap);
+
+      // When spawned, base.Destroy invokes DeSpawn which already flushed map accounting.
+      if (!wasSpawned)
+      {
+        NotifyMapAccountingChanged(previousMap);
+      }
     }
 
     /// <inheritdoc />
@@ -976,7 +983,7 @@ namespace ArchoStorage.Core
             continue;
           }
 
-          CompRottable? rot = TryGetCompOnItemOrInner<CompRottable>(item);
+          CompRottable? rot = ItemGroupKeyFactory.TryGetCompOnItemOrInner<CompRottable>(item);
           if (rot != null && rot.Active && rotRate > 0f)
           {
             rot.RotProgress += deltaTicks * rotRate;
@@ -989,7 +996,7 @@ namespace ArchoStorage.Core
             currentKey = ReindexStashedItemGroup(item, currentKey);
           }
 
-          CompTemperatureDamaged? tempDmg = TryGetCompOnItemOrInner<CompTemperatureDamaged>(item);
+          CompTemperatureDamaged? tempDmg = ItemGroupKeyFactory.TryGetCompOnItemOrInner<CompTemperatureDamaged>(item);
           if (tempDmg != null)
           {
             int steps = Math.Max(1, Math.Min(24, deltaTicks / PerishableTickInterval));
@@ -1055,13 +1062,6 @@ namespace ArchoStorage.Core
       return newKey;
     }
 
-    private static T? TryGetCompOnItemOrInner<T>(Thing item) where T : ThingComp
-    {
-      Thing inner = item.GetInnerIfMinified();
-      T? comp = inner.TryGetComp<T>();
-      return comp != null || ReferenceEquals(inner, item) ? comp : item.TryGetComp<T>();
-    }
-
     private void RebuildCatalogFromInnerContainer()
     {
       var entries = new List<(Thing Item, ItemGroupKey Key, bool IsPerishable)>(_innerContainer.Count);
@@ -1091,7 +1091,7 @@ namespace ArchoStorage.Core
 
     private void EvaluateRefrigerationAndPower(bool forceRefreshGraphic)
     {
-      CompPowerTrader? powerComp = GetComp<CompPowerTrader>();
+      CompPowerTrader? powerComp = GetPowerComp();
       PowerNet? net = powerComp?.PowerNet;
       bool hasNet = net != null;
       bool hasSource = net != null && net.HasActivePowerSource;
@@ -1107,18 +1107,18 @@ namespace ArchoStorage.Core
         compPowerOn,
         netSurplusWatts);
 
-      UpdatePowerOutput();
+      UpdatePowerOutput(powerComp);
 
       if ((changed || forceRefreshGraphic) && Spawned && Map != null)
       {
         Map.mapDrawer?.MapMeshDirty(Position, MapMeshFlagDefOf.Things);
-        GetComp<CompArchoGlower>()?.UpdateLit(Map);
+        GetGlowerComp()?.UpdateLit(Map);
       }
     }
 
-    private void UpdatePowerOutput()
+    private void UpdatePowerOutput(CompPowerTrader? powerComp = null)
     {
-      CompPowerTrader? powerComp = GetComp<CompPowerTrader>();
+      powerComp ??= GetPowerComp();
       if (powerComp == null)
       {
         return;
@@ -1126,6 +1126,10 @@ namespace ArchoStorage.Core
 
       powerComp.PowerOutput = _refrigeration.GetDesiredPowerOutput();
     }
+
+    private CompPowerTrader? GetPowerComp() => _cachedPowerComp ??= GetComp<CompPowerTrader>();
+
+    private CompArchoGlower? GetGlowerComp() => _cachedGlowerComp ??= GetComp<CompArchoGlower>();
 
     private ReconcileScope EnterReconcile(bool mapCells, bool internalContainer)
     {
@@ -1232,17 +1236,19 @@ namespace ArchoStorage.Core
       return false;
     }
 
-    private readonly struct ReconcileScope : IDisposable
+    private struct ReconcileScope : IDisposable
     {
       private readonly Building_ArchoStorage _owner;
       private readonly bool _mapCells;
       private readonly bool _internalContainer;
+      private bool _disposed;
 
       public ReconcileScope(Building_ArchoStorage owner, bool mapCells, bool internalContainer)
       {
         _owner = owner;
         _mapCells = mapCells;
         _internalContainer = internalContainer;
+        _disposed = false;
 
         if (_mapCells)
         {
@@ -1257,6 +1263,12 @@ namespace ArchoStorage.Core
 
       public void Dispose()
       {
+        if (_disposed)
+        {
+          return;
+        }
+
+        _disposed = true;
         if (_internalContainer)
         {
           Interlocked.Decrement(ref _owner._reconcilingInternalContainerDepth);

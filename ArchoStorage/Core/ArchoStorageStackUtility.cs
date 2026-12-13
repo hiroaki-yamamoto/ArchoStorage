@@ -9,6 +9,16 @@ namespace ArchoStorage.Core
   /// </summary>
   internal static class ArchoStorageStackUtility
   {
+    [ThreadStatic]
+    private static int _safeAbsorbDepth;
+
+    /// <summary>
+    /// True while the current thread is executing <see cref="TrySafeAbsorbStack"/>,
+    /// allowing <c>Thing.TryAbsorbStack</c> Harmony patches to avoid duplicating merge validation
+    /// and hit point recomputation already handled by this helper.
+    /// </summary>
+    internal static bool IsInSafeAbsorbScope => _safeAbsorbDepth > 0;
+
     /// <summary>
     /// Returns <c>true</c> if <paramref name="thing"/> is currently stored inside a
     /// <see cref="Building_ArchoStorage"/>, either spawned on its footprint cells or
@@ -36,7 +46,7 @@ namespace ArchoStorage.Core
     /// <summary>
     /// Attempts to absorb <paramref name="incoming"/> completely into <paramref name="target"/>
     /// bypassing vanilla stack limits while enforcing <see cref="StackMergePolicy.VirtualMergeCap"/>
-    /// and restoring exact <see cref="System.Numerics.BigInteger"/>-computed hit points afterward.
+    /// and restoring exact <see cref="Int128"/>-computed hit points afterward.
     /// </summary>
     /// <param name="target">Destination stack receiving absorbed items.</param>
     /// <param name="incoming">Incoming stack to absorb.</param>
@@ -78,7 +88,16 @@ namespace ArchoStorage.Core
             target.MaxHitPoints)
         : default;
 
-      bool absorbed = target.TryAbsorbStack(incoming, respectStackLimit: false);
+      bool absorbed;
+      _safeAbsorbDepth++;
+      try
+      {
+        absorbed = target.TryAbsorbStack(incoming, respectStackLimit: false);
+      }
+      finally
+      {
+        _safeAbsorbDepth--;
+      }
 
       if (useHitPoints
         && StackMergePolicy.TryResolveCorrectedHitPoints(

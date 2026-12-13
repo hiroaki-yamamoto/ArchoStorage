@@ -49,7 +49,7 @@ namespace ArchoStorage.UI
         Owner = owner;
         Snapshot = snapshot;
         Thing rep = snapshot.Representative;
-        Thing inner = rep.GetInnerIfMinified();
+        Thing inner = rep.GetInnerIfMinified() ?? rep;
         DisplayLabel = rep.LabelNoCount;
         DisplayLabelCap = rep.LabelCapNoCount;
         Description = rep.DescriptionFlavor ?? string.Empty;
@@ -132,6 +132,7 @@ namespace ArchoStorage.UI
     private readonly List<ThingCategoryDef> _availableCategories = new();
     private readonly HashSet<ThingCategoryDef> _categorySet = new();
     private Dictionary<EntryCacheKey, StoredEntry> _entryCache = new();
+    private Dictionary<EntryCacheKey, StoredEntry> _entryCacheScratch = new();
 
     private string _searchKeyword = string.Empty;
     private ThingCategoryDef? _selectedCategory;
@@ -302,9 +303,7 @@ namespace ArchoStorage.UI
           Widgets.DrawAltRect(rowRect);
         }
 
-        if (_selectedEntry != null
-          && ReferenceEquals(_selectedEntry.Owner, entry.Owner)
-          && _selectedEntry.Snapshot.Key.Equals(entry.Snapshot.Key))
+        if (ReferenceEquals(_selectedEntry, entry))
         {
           Widgets.DrawHighlightSelected(rowRect);
         }
@@ -356,7 +355,7 @@ namespace ArchoStorage.UI
       }
 
       Thing rep = _selectedEntry.Snapshot.Representative;
-      Thing innerThing = rep.GetInnerIfMinified();
+      Thing innerThing = rep.GetInnerIfMinified() ?? rep;
 
       // Header with Icon, Label, and "i" InfoCardButton
       Rect headerRect = new(inner.x, inner.y, inner.width, 36f);
@@ -443,6 +442,7 @@ namespace ArchoStorage.UI
       Widgets.Label(qtyLabelRect, "ArchoStorage_QuantityLabel".Translate());
       Text.Anchor = TextAnchor.UpperLeft;
 
+      bool prevGuiEnabled = GUI.enabled;
       Rect qtyFieldRect = new(qtyLabelRect.xMax + 6f, rect.y, 90f, 30f);
       if (stackLimit > 1)
       {
@@ -453,7 +453,7 @@ namespace ArchoStorage.UI
       {
         GUI.enabled = false;
         Widgets.TextField(qtyFieldRect, "1");
-        GUI.enabled = true;
+        GUI.enabled = prevGuiEnabled;
       }
 
       if (_cachedQuantityNoticeMax != maxOneStack)
@@ -481,11 +481,12 @@ namespace ArchoStorage.UI
       Rect equipRect = new(retrieveRect.xMax + gap, btnY, btnW, btnH);
       Rect sidearmRect = new(equipRect.xMax + gap, btnY, btnW, btnH);
 
-      bool canRetrieve = available > 0;
+      bool ownerValid = !entry.Owner.Destroyed && entry.Owner.Spawned;
+      bool canRetrieve = ownerValid && available > 0;
       bool canEquip = canRetrieve && IsEquippableItem(rep);
       bool canSidearm = canRetrieve && _sidearmBridge.IsValidSidearmItem(rep);
 
-      GUI.enabled = canRetrieve;
+      GUI.enabled = prevGuiEnabled && canRetrieve;
       if (Widgets.ButtonText(retrieveRect, "ArchoStorage_ButtonRetrieve".Translate()))
       {
         long qty = QuantityResolver.ResolveRetrieveQuantity(_quantityInput, stackLimit, available);
@@ -506,19 +507,19 @@ namespace ArchoStorage.UI
         }
       }
 
-      GUI.enabled = canEquip;
+      GUI.enabled = prevGuiEnabled && canEquip;
       if (Widgets.ButtonText(equipRect, "ArchoStorage_ButtonEquip".Translate()))
       {
         OpenColonistEquipMenu(entry, asSidearm: false);
       }
 
-      GUI.enabled = canSidearm;
+      GUI.enabled = prevGuiEnabled && canSidearm;
       if (Widgets.ButtonText(sidearmRect, "ArchoStorage_ButtonEquipSidearm".Translate()))
       {
         OpenColonistEquipMenu(entry, asSidearm: true);
       }
 
-      GUI.enabled = true;
+      GUI.enabled = prevGuiEnabled;
     }
 
     private void OpenColonistEquipMenu(StoredEntry entry, bool asSidearm)
@@ -554,6 +555,12 @@ namespace ArchoStorage.UI
 
     private void OrderPawnEquip(Pawn pawn, StoredEntry entry, bool asSidearm)
     {
+      if (entry.Owner.Destroyed || !entry.Owner.Spawned)
+      {
+        RebuildEntries();
+        return;
+      }
+
       JobDef? jobDef = DefDatabase<JobDef>.GetNamedSilentFail(
         asSidearm ? "ArchoStorage_EquipSidearmFromStorage" : "ArchoStorage_EquipFromStorage");
       if (jobDef == null)
@@ -566,7 +573,7 @@ namespace ArchoStorage.UI
       {
         string msgKey = asSidearm ? "ArchoStorage_SidearmOrderedMessage" : "ArchoStorage_EquipOrderedMessage";
         Messages.Message(
-          msgKey.Translate(pawn.LabelShortCap, entry.Snapshot.Representative.LabelNoCount),
+          msgKey.Translate(pawn.LabelShortCap, entry.DisplayLabel),
           pawn,
           MessageTypeDefOf.TaskCompletion,
           historical: false);
@@ -591,17 +598,17 @@ namespace ArchoStorage.UI
         return _sidearmBridge.CanPawnEquipSidearm(pawn, item);
       }
 
+      if (CompBiocodable.IsBiocoded(item) && !CompBiocodable.IsBiocodedFor(item, pawn))
+      {
+        return false;
+      }
+
       if (item.def.IsApparel)
       {
         return pawn.apparel != null && ApparelUtility.HasPartsToWear(pawn, item.def);
       }
 
       if (item.def.IsWeapon && pawn.WorkTagIsDisabled(WorkTags.Violent))
-      {
-        return false;
-      }
-
-      if (CompBiocodable.IsBiocoded(item) && !CompBiocodable.IsBiocodedFor(item, pawn))
       {
         return false;
       }
@@ -614,7 +621,8 @@ namespace ArchoStorage.UI
       Thing rep)
     {
       var rows = new List<KeyValuePair<string, string>>();
-      Thing inner = rep.GetInnerIfMinified();
+      Thing inner = rep.GetInnerIfMinified() ?? rep;
+      bool isWrapped = !ReferenceEquals(inner, rep);
 
       string category = inner.def.FirstThingCategory?.LabelCap.ToString()
         ?? rep.def.FirstThingCategory?.LabelCap.ToString()
@@ -652,13 +660,13 @@ namespace ArchoStorage.UI
         rows.Add(new("ArchoStorage_AttrTainted".Translate(), "ArchoStorage_AttrYes".Translate()));
       }
 
-      CompBiocodable? bio = TryGetCompOnInnerOrOuter<CompBiocodable>(inner, rep);
+      CompBiocodable? bio = ItemGroupKeyFactory.TryGetCompOnInnerOrOuter<CompBiocodable>(rep, inner, isWrapped);
       if (bio != null && bio.Biocoded)
       {
         rows.Add(new("ArchoStorage_AttrBiocoded".Translate(), bio.CodedPawnLabel ?? "ArchoStorage_AttrYes".Translate().ToString()));
       }
 
-      CompRottable? rot = TryGetCompOnInnerOrOuter<CompRottable>(inner, rep);
+      CompRottable? rot = ItemGroupKeyFactory.TryGetCompOnInnerOrOuter<CompRottable>(rep, inner, isWrapped);
       if (rot != null)
       {
         rows.Add(new("ArchoStorage_AttrRotState".Translate(), $"{rot.Stage} ({rot.RotProgressPct:P0})"));
@@ -711,15 +719,8 @@ namespace ArchoStorage.UI
 
     private static float ReadRotProgressPct(Thing rep)
     {
-      Thing inner = rep.GetInnerIfMinified();
-      CompRottable? rot = TryGetCompOnInnerOrOuter<CompRottable>(inner, rep);
+      CompRottable? rot = ItemGroupKeyFactory.TryGetCompOnItemOrInner<CompRottable>(rep);
       return rot?.RotProgressPct ?? -1f;
-    }
-
-    private static T? TryGetCompOnInnerOrOuter<T>(Thing inner, Thing outer) where T : ThingComp
-    {
-      T? comp = inner.TryGetComp<T>();
-      return comp != null || ReferenceEquals(inner, outer) ? comp : outer.TryGetComp<T>();
     }
 
     private void RefreshIfNeeded()
@@ -820,7 +821,8 @@ namespace ArchoStorage.UI
       ItemGroupKey? prevKey = _selectedEntry?.Snapshot.Key;
       Building_ArchoStorage? prevOwner = _selectedEntry?.Owner;
 
-      var nextCache = new Dictionary<EntryCacheKey, StoredEntry>(_entryCache.Count);
+      Dictionary<EntryCacheKey, StoredEntry> nextCache = _entryCacheScratch;
+      nextCache.Clear();
       _allEntries.Clear();
       _categorySet.Clear();
 
@@ -861,7 +863,9 @@ namespace ArchoStorage.UI
         }
       }
 
+      _entryCacheScratch = _entryCache;
       _entryCache = nextCache;
+      _entryCacheScratch.Clear();
 
       _allEntries.Sort(static (a, b) => string.Compare(a.DisplayLabel, b.DisplayLabel, StringComparison.OrdinalIgnoreCase));
 

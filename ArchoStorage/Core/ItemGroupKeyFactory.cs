@@ -12,6 +12,14 @@ namespace ArchoStorage.Core
   /// </summary>
   public static class ItemGroupKeyFactory
   {
+    private const int InlineDoerEntryBufferSize = 4;
+
+    [InlineArray(InlineDoerEntryBufferSize)]
+    private struct NamedFloatBuffer4
+    {
+      private (string Key, float Value) _element0;
+    }
+
     [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "values")]
     private static extern ref Dictionary<ResearchProjectDef, float>? GetResearchDoerValues(
       ReadingOutcomeDoerGainResearch doer);
@@ -42,7 +50,7 @@ namespace ArchoStorage.Core
         throw new ArgumentNullException(nameof(thing));
       }
 
-      Thing inner = thing.GetInnerIfMinified();
+      Thing inner = thing.GetInnerIfMinified() ?? thing;
       bool isWrapped = !ReferenceEquals(inner, thing);
 
       int? quality = inner.TryGetQuality(out QualityCategory qc)
@@ -58,7 +66,7 @@ namespace ArchoStorage.Core
 
       bool biocoded = false;
       string? biocodedPawnId = null;
-      CompBiocodable? bio = TryGetComp<CompBiocodable>(thing, inner, isWrapped);
+      CompBiocodable? bio = TryGetCompOnInnerOrOuter<CompBiocodable>(thing, inner, isWrapped);
       if (bio != null && bio.Biocoded)
       {
         biocoded = true;
@@ -69,7 +77,7 @@ namespace ArchoStorage.Core
       string? styleDefName = styleDef?.defName;
 
       int? colorArgb = null;
-      CompColorable? colorable = TryGetComp<CompColorable>(thing, inner, isWrapped);
+      CompColorable? colorable = TryGetCompOnInnerOrOuter<CompColorable>(thing, inner, isWrapped);
       if (colorable != null && colorable.Active)
       {
         colorArgb = PackColorArgb(colorable.Color);
@@ -81,7 +89,7 @@ namespace ArchoStorage.Core
 
       int rotStage = 0;
       int rotBucket = 0;
-      CompRottable? rottable = TryGetComp<CompRottable>(thing, inner, isWrapped);
+      CompRottable? rottable = TryGetCompOnInnerOrOuter<CompRottable>(thing, inner, isWrapped);
       if (rottable != null)
       {
         rotStage = (int)rottable.Stage;
@@ -89,12 +97,12 @@ namespace ArchoStorage.Core
       }
 
       string? ingredientsSig = BuildIngredientsSignature(
-        TryGetComp<CompIngredients>(thing, inner, isWrapped));
+        TryGetCompOnInnerOrOuter<CompIngredients>(thing, inner, isWrapped));
       string? innerDefName = isWrapped ? inner.def?.defName : null;
       ThingDef? stuff = inner.Stuff ?? (isWrapped ? thing.Stuff : null);
 
       Book? book = inner as Book ?? (isWrapped ? thing as Book : null);
-      CompReadable? readable = book?.BookComp ?? TryGetComp<CompReadable>(thing, inner, isWrapped);
+      CompReadable? readable = book?.BookComp ?? TryGetCompOnInnerOrOuter<CompReadable>(thing, inner, isWrapped);
       string? bookAttributesSig = BuildBookAttributesSignature(book, readable);
 
       return new ItemGroupKey(
@@ -125,13 +133,27 @@ namespace ArchoStorage.Core
         return false;
       }
 
-      Thing inner = thing.GetInnerIfMinified();
+      Thing inner = thing.GetInnerIfMinified() ?? thing;
       bool isWrapped = !ReferenceEquals(inner, thing);
-      return TryGetComp<CompRottable>(thing, inner, isWrapped) != null
-        || TryGetComp<CompTemperatureDamaged>(thing, inner, isWrapped) != null;
+      return TryGetCompOnInnerOrOuter<CompRottable>(thing, inner, isWrapped) != null
+        || TryGetCompOnInnerOrOuter<CompTemperatureDamaged>(thing, inner, isWrapped) != null;
     }
 
-    private static T? TryGetComp<T>(Thing outer, Thing inner, bool isWrapped) where T : ThingComp
+    /// <summary>
+    /// Resolves a component of type <typeparamref name="T"/> from <paramref name="item"/>'s
+    /// inner thing when minified, falling back to the outer wrapper if absent.
+    /// </summary>
+    internal static T? TryGetCompOnItemOrInner<T>(Thing item) where T : ThingComp
+    {
+      Thing inner = item.GetInnerIfMinified() ?? item;
+      return TryGetCompOnInnerOrOuter<T>(item, inner, !ReferenceEquals(inner, item));
+    }
+
+    /// <summary>
+    /// Resolves a component of type <typeparamref name="T"/> from <paramref name="inner"/> first,
+    /// falling back to <paramref name="outer"/> only when <paramref name="isWrapped"/> is true.
+    /// </summary>
+    internal static T? TryGetCompOnInnerOrOuter<T>(Thing outer, Thing inner, bool isWrapped) where T : ThingComp
     {
       T? comp = inner.TryGetComp<T>();
       return comp != null || !isWrapped ? comp : outer.TryGetComp<T>();
@@ -294,7 +316,23 @@ namespace ArchoStorage.Core
     {
       if (entries == null || entries.Count == 0)
       {
-        return BookAttributeSignatureBuilder.FormatNamedFloatEntries(typeName, null);
+        return BookAttributeSignatureBuilder.FormatNamedFloatEntries(typeName, ReadOnlySpan<(string, float)>.Empty);
+      }
+
+      if (entries.Count <= InlineDoerEntryBufferSize)
+      {
+        NamedFloatBuffer4 buffer = default;
+        Span<(string Key, float Value)> span = buffer;
+        int count = 0;
+        foreach (KeyValuePair<TDef, float> kvp in entries)
+        {
+          if (kvp.Key != null)
+          {
+            span[count++] = (kvp.Key.defName, kvp.Value);
+          }
+        }
+
+        return BookAttributeSignatureBuilder.FormatNamedFloatEntries(typeName, span[..count]);
       }
 
       var list = new List<(string Key, float Value)>(entries.Count);
@@ -320,7 +358,7 @@ namespace ArchoStorage.Core
 
       if (entries == null)
       {
-        return BookAttributeSignatureBuilder.FormatNamedFloatEntries(typeName, null);
+        return BookAttributeSignatureBuilder.FormatNamedFloatEntries(typeName, ReadOnlySpan<(string, float)>.Empty);
       }
 
       int capacity = entries is IReadOnlyCollection<KeyValuePair<TDef, float>> col ? col.Count : 2;

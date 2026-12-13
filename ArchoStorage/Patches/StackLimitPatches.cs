@@ -148,7 +148,7 @@ namespace ArchoStorage.Patches
         return default;
       }
 
-      if (!IsStoredInArchoStorageForPostMapInit(thing))
+      if (!ArchoStorageStackUtility.IsStoredInArchoStorage(thing))
       {
         return default;
       }
@@ -178,16 +178,6 @@ namespace ArchoStorage.Patches
       }
 
       return Coordinator.Enter(thing.def, thing.stackCount, GetStackLimit, SetStackLimit);
-    }
-
-    private static bool IsStoredInArchoStorageForPostMapInit(Thing thing)
-    {
-      if (MapComponent_ArchoStorageRegistry.IsStoredItem(thing))
-      {
-        return true;
-      }
-
-      return thing.ParentHolder is Building_ArchoStorage holder && !holder.Destroyed;
     }
   }
 }

@@ -16,35 +16,93 @@ namespace ArchoStorage.Integration
     /// </summary>
     public static Action<TPawn, TWeapon>? TryCompileEquipWeapon<TPawn, TWeapon>(MethodInfo? method)
     {
-      if (method == null || !method.IsStatic)
+      if (!TryBuildEquipWeaponCall<TPawn, TWeapon>(
+        method,
+        out ParameterExpression? pawnParam,
+        out ParameterExpression? weaponParam,
+        out MethodCallExpression? call))
       {
         return null;
+      }
+
+      try
+      {
+        return Expression.Lambda<Action<TPawn, TWeapon>>(call!, pawnParam!, weaponParam!).Compile();
+      }
+      catch
+      {
+        return null;
+      }
+    }
+
+    /// <summary>
+    /// Compiles a static sidearm equip method accepting (pawn, weapon[, bool[, bool]])
+    /// into a reusable <see cref="Func{TPawn, TWeapon, Boolean}"/> delegate that preserves
+    /// a <see cref="bool"/> return value (or returns <c>true</c> for <c>void</c>/other return types).
+    /// </summary>
+    public static Func<TPawn, TWeapon, bool>? TryCompileEquipWeaponFunc<TPawn, TWeapon>(MethodInfo? method)
+    {
+      if (!TryBuildEquipWeaponCall<TPawn, TWeapon>(
+        method,
+        out ParameterExpression? pawnParam,
+        out ParameterExpression? weaponParam,
+        out MethodCallExpression? call))
+      {
+        return null;
+      }
+
+      try
+      {
+        Expression body = method!.ReturnType == typeof(bool)
+          ? call!
+          : Expression.Block(call!, Expression.Constant(true));
+        return Expression.Lambda<Func<TPawn, TWeapon, bool>>(body, pawnParam!, weaponParam!).Compile();
+      }
+      catch
+      {
+        return null;
+      }
+    }
+
+    private static bool TryBuildEquipWeaponCall<TPawn, TWeapon>(
+      MethodInfo? method,
+      out ParameterExpression? pawnParam,
+      out ParameterExpression? weaponParam,
+      out MethodCallExpression? call)
+    {
+      pawnParam = null;
+      weaponParam = null;
+      call = null;
+
+      if (method == null || !method.IsStatic)
+      {
+        return false;
       }
 
       ParameterInfo[] ps = method.GetParameters();
       if (ps.Length is < 2 or > 4)
       {
-        return null;
+        return false;
       }
 
       if (!ps[0].ParameterType.IsAssignableFrom(typeof(TPawn))
         || !ps[1].ParameterType.IsAssignableFrom(typeof(TWeapon)))
       {
-        return null;
+        return false;
       }
 
       for (int i = 2; i < ps.Length; i++)
       {
         if (ps[i].ParameterType != typeof(bool))
         {
-          return null;
+          return false;
         }
       }
 
       try
       {
-        ParameterExpression pawnParam = Expression.Parameter(typeof(TPawn), "pawn");
-        ParameterExpression weaponParam = Expression.Parameter(typeof(TWeapon), "weapon");
+        pawnParam = Expression.Parameter(typeof(TPawn), "pawn");
+        weaponParam = Expression.Parameter(typeof(TWeapon), "weapon");
         var args = new Expression[ps.Length];
         args[0] = ConvertIfNeeded(pawnParam, ps[0].ParameterType);
         args[1] = ConvertIfNeeded(weaponParam, ps[1].ParameterType);
@@ -58,12 +116,12 @@ namespace ArchoStorage.Integration
           args[3] = Expression.Constant(true);
         }
 
-        MethodCallExpression call = Expression.Call(method, args);
-        return Expression.Lambda<Action<TPawn, TWeapon>>(call, pawnParam, weaponParam).Compile();
+        call = Expression.Call(method, args);
+        return true;
       }
       catch
       {
-        return null;
+        return false;
       }
     }
 

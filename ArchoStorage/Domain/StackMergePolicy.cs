@@ -1,18 +1,16 @@
-using System.Numerics;
-
 namespace ArchoStorage.Domain
 {
   /// <summary>
   /// Pure domain policy governing safe stack merging for oversized stacks stored inside
   /// <c>Building_ArchoStorage</c>, enforcing merge capacity limits and computing weighted-average
-  /// hit points in arbitrary-precision <see cref="BigInteger"/> arithmetic before converting back
-  /// to RimWorld's 32-bit <see cref="int"/> representation.
+  /// hit points in zero-allocation 128-bit <see cref="Int128"/> integer arithmetic before converting
+  /// back to RimWorld's 32-bit <see cref="int"/> representation.
   /// </summary>
   public static class StackMergePolicy
   {
     /// <summary>
     /// Captures pre-absorption stack state for <c>Thing.TryAbsorbStack</c> Harmony
-    /// Prefix/Postfix protection so stored items restore exact <see cref="BigInteger"/>
+    /// Prefix/Postfix protection so stored items restore exact <see cref="Int128"/>
     /// weighted-average hit points after vanilla execution.
     /// </summary>
     public readonly struct MergeHitPointsState
@@ -91,7 +89,7 @@ namespace ArchoStorage.Domain
         return false;
       }
 
-      BigInteger combined = (BigInteger)targetStackCount + incomingStackCount;
+      long combined = (long)targetStackCount + incomingStackCount;
       return combined <= mergeCap && combined <= int.MaxValue;
     }
 
@@ -99,9 +97,10 @@ namespace ArchoStorage.Domain
     /// Computes the ceiling-rounded weighted-average hit points after absorbing
     /// <paramref name="absorbedCount"/> units at <paramref name="incomingHitPoints"/> into
     /// <paramref name="targetStackCount"/> units at <paramref name="targetHitPoints"/>.
-    /// All intermediate products, sums, division, ceiling rounding, and range clamping are
-    /// evaluated using <see cref="BigInteger"/> to prevent 32-bit or 64-bit integer overflow and
-    /// floating-point precision loss, then converted back to a clamped <see cref="int"/> in
+    /// Fast-paths identical hit points in O(1) without division, and evaluates all intermediate
+    /// products, sums, division, ceiling rounding, and range clamping in zero-allocation 128-bit
+    /// <see cref="Int128"/> arithmetic to prevent 32-bit or 64-bit integer overflow and
+    /// floating-point precision loss, then converts back to a clamped <see cref="int"/> in
     /// <c>[1, max(1, maxHitPoints)]</c>.
     /// </summary>
     /// <param name="targetHitPoints">Current hit points of the target stack.</param>
@@ -118,32 +117,32 @@ namespace ArchoStorage.Domain
       int maxHitPoints)
     {
       int safeMaxHp = Math.Max(1, maxHitPoints);
-      if (absorbedCount <= 0)
+      if (absorbedCount <= 0 || targetHitPoints == incomingHitPoints)
       {
         return ClampHitPoints(targetHitPoints, safeMaxHp);
       }
 
       int safeTargetCount = Math.Max(0, targetStackCount);
-      BigInteger targetCountBig = safeTargetCount;
-      BigInteger absorbedCountBig = absorbedCount;
-      BigInteger totalCount = targetCountBig + absorbedCountBig;
+      Int128 targetCountWide = safeTargetCount;
+      Int128 absorbedCountWide = absorbedCount;
+      Int128 totalCount = targetCountWide + absorbedCountWide;
 
-      if (totalCount <= BigInteger.Zero)
+      if (totalCount <= Int128.Zero)
       {
         return ClampHitPoints(targetHitPoints, safeMaxHp);
       }
 
-      BigInteger numerator =
-        ((BigInteger)targetHitPoints * targetCountBig)
-        + ((BigInteger)incomingHitPoints * absorbedCountBig);
+      Int128 numerator =
+        ((Int128)targetHitPoints * targetCountWide)
+        + ((Int128)incomingHitPoints * absorbedCountWide);
 
-      (BigInteger quotient, BigInteger remainder) = BigInteger.DivRem(numerator, totalCount);
-      if (remainder > BigInteger.Zero)
+      (Int128 quotient, Int128 remainder) = Int128.DivRem(numerator, totalCount);
+      if (remainder > Int128.Zero)
       {
-        quotient += BigInteger.One;
+        quotient += Int128.One;
       }
 
-      return ClampBigIntegerHitPoints(quotient, safeMaxHp);
+      return ClampInt128HitPoints(quotient, safeMaxHp);
     }
 
     /// <summary>
@@ -237,17 +236,14 @@ namespace ArchoStorage.Domain
       return Math.Clamp(hitPoints, 1, safeMaxHp);
     }
 
-    private static int ClampBigIntegerHitPoints(BigInteger value, int safeMaxHp)
+    private static int ClampInt128HitPoints(Int128 value, int safeMaxHp)
     {
-      BigInteger minHp = BigInteger.One;
-      BigInteger maxHp = safeMaxHp;
-
-      if (value < minHp)
+      if (value < Int128.One)
       {
         return 1;
       }
 
-      if (value > maxHp)
+      if (value > safeMaxHp)
       {
         return safeMaxHp;
       }

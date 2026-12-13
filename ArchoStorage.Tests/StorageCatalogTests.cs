@@ -867,5 +867,114 @@ namespace ArchoStorage.Tests
 
       Assert.AreEqual(10L, catalog.TotalItemCount);
     }
+
+    [TestMethod]
+    public void RemoveExactItem_WhenLiveStackCountAlreadyZeroed_SubtractsTrackedCountWithZeroDrift()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var mealKey = new ItemGroupKey("MealSimple");
+      var steelKey = new ItemGroupKey("Steel");
+
+      var meal1 = new FakeItem("MealSimple", 50, 10, 12.0);
+      var meal2 = new FakeItem("MealSimple", 20, 10, 12.0);
+      var steel = new FakeItem("Steel", 100, 75, 2.0);
+
+      catalog.RegisterPlacedItem(meal1, mealKey, isPerishable: true);
+      catalog.RegisterPlacedItem(meal2, mealKey, isPerishable: true);
+      catalog.RegisterPlacedItem(steel, steelKey, isPerishable: false);
+
+      // Simulate external depletion/destruction setting StackCount = 0 before RemoveExactItem runs.
+      meal1.StackCount = 0;
+      Assert.IsTrue(catalog.RemoveExactItem(meal1, mealKey));
+      Assert.AreEqual(120L, catalog.TotalItemCount);
+      Assert.AreEqual(20L, catalog.GetAvailableCount(mealKey));
+      Assert.AreEqual((20 * 12.0) + (100 * 2.0), catalog.TotalMarketValue, 0.001);
+
+      // Deplete the last stack in mealKey while steelKey still exists.
+      meal2.StackCount = 0;
+      Assert.IsTrue(catalog.RemoveExactItem(meal2));
+      Assert.AreEqual(100L, catalog.TotalItemCount);
+      Assert.AreEqual(1, catalog.DistinctGroupCount);
+      Assert.AreEqual(0, catalog.PerishableGroupCount);
+      Assert.AreEqual(200.0, catalog.TotalMarketValue, 0.001);
+    }
+
+    [TestMethod]
+    public void Add_DuplicateLiveInstance_IsIdempotentAndDoesNotDoubleCount()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var key = new ItemGroupKey("Apparel_Robe", "Cloth", quality: 2, hitPoints: 100);
+      var robe = new FakeItem("Apparel_Robe", 1, 1, 40.0);
+
+      Assert.IsFalse(catalog.Add(robe, key, isPerishable: false));
+      Assert.IsFalse(catalog.Add(robe, key, isPerishable: false));
+
+      Assert.AreEqual(1L, catalog.TotalItemCount);
+      Assert.AreEqual(40.0, catalog.TotalMarketValue, 0.001);
+      Assert.HasCount(1, catalog.GetBucketItems(key));
+    }
+
+    [TestMethod]
+    public void ReleaseReservation_ByJobIdAndKey_ReleasesOnlyTargetedKey()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var neutroKey = new ItemGroupKey("Neutroamine");
+      var clothKey = new ItemGroupKey("Cloth");
+
+      catalog.Add(new FakeItem("Neutroamine", 20, 75, 6.0), neutroKey, isPerishable: false);
+      catalog.Add(new FakeItem("Cloth", 30, 75, 1.5), clothKey, isPerishable: false);
+
+      Assert.IsTrue(catalog.TryReserve(601, "Pawn_1", neutroKey, 5));
+      Assert.IsTrue(catalog.TryReserve(601, "Pawn_1", clothKey, 10));
+
+      Assert.AreEqual(5L, catalog.ReleaseReservation(601, neutroKey));
+      Assert.AreEqual(0L, catalog.GetReservedQuantity(601, neutroKey));
+      Assert.AreEqual(20L, catalog.GetAvailableCount(neutroKey));
+
+      // Cloth reservation for the same job remains intact.
+      Assert.AreEqual(10L, catalog.GetReservedQuantity(601, clothKey));
+      Assert.AreEqual(20L, catalog.GetAvailableCount(clothKey));
+      Assert.IsTrue(catalog.HasActiveReservations);
+
+      // Releasing an unreserved key is a no-op.
+      Assert.AreEqual(0L, catalog.ReleaseReservation(601, neutroKey));
+
+      Assert.AreEqual(10L, catalog.ReleaseReservation(601, clothKey));
+      Assert.IsFalse(catalog.HasActiveReservations);
+    }
+
+    [TestMethod]
+    public void RebuildPreservingReservations_ConcurrentLockFreeReadsNeverObserveZeroDip()
+    {
+      var catalog = new StorageCatalog<FakeItem>(new FakeItemAdapter());
+      var key = new ItemGroupKey("Steel");
+      var stack = new FakeItem("Steel", 500, 75, 2.0);
+      var entries = new[] { (stack, key, false) };
+      catalog.RebuildPreservingReservations(entries, allowMerge: false);
+
+      using var cts = new CancellationTokenSource();
+      var readerTask = Task.Run(() =>
+      {
+        while (!cts.IsCancellationRequested)
+        {
+          Assert.AreEqual(500L, catalog.TotalItemCount);
+          Assert.AreEqual(1, catalog.DistinctGroupCount);
+          Assert.AreEqual(1000.0, catalog.TotalMarketValue, 0.001);
+        }
+      });
+
+      try
+      {
+        for (int i = 0; i < 2000; i++)
+        {
+          catalog.RebuildPreservingReservations(entries, allowMerge: false);
+        }
+      }
+      finally
+      {
+        cts.Cancel();
+        readerTask.GetAwaiter().GetResult();
+      }
+    }
   }
 }

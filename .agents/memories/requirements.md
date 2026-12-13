@@ -89,7 +89,7 @@ This library aims to create a mod for RimWorld that provides high-capacity stora
 - Provides a refrigeration function
 - Provides a function to choose whether the market value of stored items is counted toward colony wealth
 - Storing items requires no power. However, when the refrigeration function is enabled, it consumes a fixed 1,200W of power regardless of the number of stored items
-  - If power consumption exceeds power generation, the refrigeration function is disabled until power generation exceeds consumption again
+  - If power consumption exceeds power generation (or power is lost), the refrigeration function is disabled until power generation exceeds consumption by at least the 1,200W refrigeration demand
 
 ## Command Palette
 - When multiple objects are selected and the values of each switch button differ among them, that switch is treated as "OFF"
@@ -120,12 +120,12 @@ This library aims to create a mod for RimWorld that provides high-capacity stora
   - If an item is stackable, allow specifying a quantity up to 1 stack in the Quantity input field (clamped to `min(stackLimit, availableCount)`)
     - If left empty or set to 0, 1 stack is retrieved
     - If an item is non-stackable (`stackLimit == 1`), the Quantity input field is disabled and fixed to `1`
-  - Enable the following button only when an item is selected from the list and has unreserved stock available (`available > 0`):
+  - Enable the following button only when an item is selected from the list, the owning storage core is still spawned/valid, and it has unreserved stock available (`available > 0`):
     - "Retrieve" button
-  - Enable the following button only when an item is selected from the list, has unreserved stock available (`available > 0`), and the item is equippable:
+  - Enable the following button only when an item is selected from the list, the owning storage core is still spawned/valid, it has unreserved stock available (`available > 0`), and the item is equippable:
     - "Equip" button
-  - Enable the following button only when an item is selected from the list, has unreserved stock available (`available > 0`), the item is equippable as a weapon/sidearm, and either (Simple Sidearms or Simple Sidearms - Reworked) is installed:
+  - Enable the following button only when an item is selected from the list, the owning storage core is still spawned/valid, it has unreserved stock available (`available > 0`), the item is equippable as a weapon/sidearm, and either (Simple Sidearms or Simple Sidearms - Reworked) is installed:
     - "Equip as Sidearm" button
   - Clicking the "Retrieve" button spawns and ejects the selected item(s) around the object.
-  - Clicking the "Equip" button opens a dropdown menu to select a colonist, and the selected colonist equips the item.
-  - Clicking the "Equip as Sidearm" button opens a dropdown menu to select a colonist, and the selected colonist equips the item as a sidearm.
+  - Clicking the "Equip" button opens a dropdown menu to select an eligible colonist (checking biocoding for both apparel and weapons, body parts for apparel, and non-violent restriction for weapons), and the selected colonist equips the item (re-verifying eligibility on arrival and safely dropping the item nearby if equipping fails).
+  - Clicking the "Equip as Sidearm" button opens a dropdown menu to select an eligible colonist, and the selected colonist equips the item as a sidearm (falling back to dropping the item nearby if the sidearm mod declines or fails).

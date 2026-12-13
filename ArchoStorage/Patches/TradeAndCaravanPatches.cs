@@ -77,7 +77,7 @@ namespace ArchoStorage.Patches
     /// <summary>
     /// Protects items stored inside <see cref="Building_ArchoStorage"/> from 32-bit
     /// integer overflow during <see cref="Thing.TryAbsorbStack"/> by precomputing the
-    /// exact <see cref="System.Numerics.BigInteger"/> weighted-average hit points and
+    /// exact <see cref="Int128"/> weighted-average hit points and
     /// blocking invalid or over-cap merges.
     /// </summary>
     [HarmonyPatch(typeof(Thing), nameof(Thing.TryAbsorbStack))]
@@ -92,7 +92,8 @@ namespace ArchoStorage.Patches
     {
       __state = default;
 
-      if (!ArchoStorageStackUtility.IsStoredInArchoStorage(__instance)
+      if (ArchoStorageStackUtility.IsInSafeAbsorbScope
+        || !ArchoStorageStackUtility.IsStoredInArchoStorage(__instance)
         || other == null
         || !__instance.CanStackWith(other))
       {
@@ -134,7 +135,7 @@ namespace ArchoStorage.Patches
     }
 
     /// <summary>
-    /// Restores <see cref="System.Numerics.BigInteger"/>-computed hit points on stored items
+    /// Restores <see cref="Int128"/>-computed hit points on stored items
     /// after <see cref="Thing.TryAbsorbStack"/> executes and keeps <see cref="Building_ArchoStorage"/>
     /// catalog totals synchronized when external code merges into a stored cell item.
     /// </summary>

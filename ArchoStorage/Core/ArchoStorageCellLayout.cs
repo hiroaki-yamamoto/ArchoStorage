@@ -294,7 +294,20 @@ namespace ArchoStorage.Core
         }
       }
 
-      if (incoming.Spawned && incomingSlotIdx < 0)
+      // Incoming is already placed in one of this core's cell slots for this key.
+      if (incomingSlotIdx >= 0)
+      {
+        if (incoming.stackCount > incoming.def.stackLimit && CountNullSlots(slots) > 0)
+        {
+          DistributeLargeStackIntoEmptySlots(catalog, incoming, key, isPerishable, cells, slots, incomingSlotIdx, map);
+          return;
+        }
+
+        HideItemVisualsOnMap(incoming, map);
+        return;
+      }
+
+      if (incoming.Spawned)
       {
         int currentIdx = FindCellIndex(cells, incoming.Position);
         if (currentIdx >= 0 && slots[currentIdx] == null)
