@@ -74,6 +74,7 @@ ArchoStorage/ (mod root)
 │   ├── Core/
 │   │   ├── ArchoStorageCellLayout.cs
 │   │   ├── ArchoStorageSelectionUtility.cs
+│   │   ├── ArchoStorageStackUtility.cs
 │   │   ├── Building_ArchoStorage.cs
 │   │   ├── Command_ArchoToggle.cs
 │   │   ├── ItemGroupKeyFactory.cs
@@ -89,6 +90,7 @@ ArchoStorage/ (mod root)
 │   │   ├── QuantityResolver.cs
 │   │   ├── RefrigerationController.cs
 │   │   ├── SearchRefreshCoordinator.cs
+│   │   ├── StackMergePolicy.cs
 │   │   ├── StorageCatalog.cs
 │   │   ├── StorageOwnershipPolicy.cs
 │   │   ├── StoredThingGizmoPolicy.cs
@@ -120,6 +122,7 @@ ArchoStorage/ (mod root)
     ├── RefrigerationControllerTests.cs
     ├── SearchRefreshCoordinatorTests.cs
     ├── SidearmDelegateCompilerTests.cs
+    ├── StackMergePolicyTests.cs
     ├── StorageCatalogTests.cs
     ├── StorageOwnershipPolicyTests.cs
     ├── StoredThingGizmoPolicyTests.cs
@@ -209,7 +212,7 @@ To provide unlimited practical storage with full vanilla AI/bill/resource/trade/
    - `VisualAndInteractionPatches` prevents direct player selection (`GenUI.ThingsUnderMouse`, `Selector.SelectableObjectsAt`, `Selector.SelectableObjectsUnderMouse`, `Selector.SelectInternal`).
    - During `Building_ArchoStorage.GetGizmos()`, `StoredThingGizmoPolicy.BeginSuppressScope()` suppresses `SlotGroup.HeldThings` (avoiding $O(N)$ per-item gizmo generation) and filters out `Command_SelectStorage`.
 2. **4-Cell Stack Balancing & Beyond-Limit Merging (`ArchoStorageCellLayout` & `StackLimitPatches`)**:
-   - **Stackable Items (`def.stackLimit > 1`)**: Normalized to at most **one stack per footprint cell per `ItemGroupKey`** (up to 4 live stacks per attribute group). `ArchoStorageCellLayout` uses stack-allocated `[InlineArray(4)]` buffers (`CellBuffer4`, `ThingSlotBuffer4`, `ThingBuffer4`, `IntSlotBuffer4`), `StorageCatalog.TryCopyBucketItems`, and `StorageCatalog.FillEvenCellCounts` so standard `2x2` ingestion and distribution incur zero heap allocations (falling back to heap buffers only for larger footprints or overflowed buckets). When an oversized stack arrives with empty cell slots available, it is distributed evenly across up to 4 cells. Once all 4 footprint cells hold a stack of that `ItemGroupKey`, incoming items merge into the smallest stack via `TryAbsorbStack(incoming, respectStackLimit: false)` (up to `VirtualMergeCap = 1_000_000_000` in `StorageCatalog`).
+   - **Stackable Items (`def.stackLimit > 1`)**: Normalized to at most **one stack per footprint cell per `ItemGroupKey`** (up to 4 live stacks per attribute group). `ArchoStorageCellLayout` uses stack-allocated `[InlineArray(4)]` buffers (`CellBuffer4`, `ThingSlotBuffer4`, `ThingBuffer4`, `IntSlotBuffer4`), `StorageCatalog.TryCopyBucketItems`, and `StorageCatalog.FillEvenCellCounts` so standard `2x2` ingestion and distribution incur zero heap allocations (falling back to heap buffers only for larger footprints or overflowed buckets). When an oversized stack arrives with empty cell slots available, it is distributed evenly across up to 4 cells. Once all 4 footprint cells hold a stack of that `ItemGroupKey`, incoming items merge into the smallest stack via `ArchoStorageStackUtility.TrySafeAbsorbStack` (up to `StackMergePolicy.VirtualMergeCap = 1_000_000_000`), which prevents RimWorld's 32-bit `int` HitPoints multiplication overflow during `Thing.TryAbsorbStack` by computing weighted-average hit points in `System.Numerics.BigInteger` arithmetic and restoring a clamped `int` (`[1, MaxHitPoints]`). In addition, `TradeAndCaravanPatches` protects stored items (spawned on storage cells or held in `_innerContainer`) against external `Thing.TryAbsorbStack` calls via a Harmony Prefix/Postfix using `StackMergePolicy.CreateMergeHitPointsState` and `TryResolveCorrectedHitPoints`.
    - `ListerMergeables.ShouldBeMergeable` is patched to return `false` for stored items so `WorkGiver_Merge` never loops merging the 4 cell stacks.
    - **Dynamic Stack-Limit Guard (`StackLimitPatches` + `DynamicStackLimitCoordinator<ThingDef>`)**: Temporarily elevates `ThingDef.stackLimit` to `Thing.stackCount` via a thread-safe, reference-counted `Lease` solely during `Thing.PostMapInit`, `ThingWithComps.PostMapInit`, `Thing.SpawnSetup`, and `ThingWithComps.SpawnSetup` for oversized stored items (running before `OskarPotocki.VFECore`, `OskarPotocki.VanillaExpandedFramework`, and `PipeSystem`), restoring the exact original limit on exit so unstored items are unaffected and stored stacks are never truncated on load.
    - **Non-Stackable Items (`def.stackLimit == 1`)**: Placed on the least crowded footprint cell and registered as distinct references in `StorageCatalog` (`List<TItem>` paired with `Dictionary<TItem, int> ItemIndices` and swap-with-last removal for $O(1)$ removal).
@@ -384,6 +387,7 @@ Opening via **Check Contents** displays a non-pausing, draggable, resizable RimW
 | `Building_ArchoStorage` | `Building_Storage` subclass (`IThingHolder`, `IThingHolderTickable`, `IThingHolderEvents<Thing>`); coordinates map-cell storage, `_innerContainer` (for Uninstall/legacy migration), `_catalog`, switch states, `ExposeData`, gizmos, `DeSpawn`, and `Destroy`. |
 | `ArchoStorageCellLayout` | Internal static helper managing physical 4-cell placement/balancing (using stack-allocated `[InlineArray(4)]` buffers for zero-allocation `2x2` ingestion), stack merging, map-cell reconciliation, visual cache cleanup, and adjacent drop-cell selection. |
 | `ArchoStorageSelectionUtility` | Shared helper collecting selected `Building_ArchoStorage` instances and evaluating combined selection states without allocations. |
+| `ArchoStorageStackUtility` | Internal helper routing mod stack merges through `TrySafeAbsorbStack` (`VirtualMergeCap` + `BigInteger` hit point restoration) and evaluating stored-item ownership (`IsStoredInArchoStorage`). |
 | `RimWorldItemAdapter` | `IItemAdapter<Thing>` bridging `Thing` stack counts, limits, market values, unlimited merging, and stack splitting to `StorageCatalog<Thing>`. |
 | `ItemGroupKeyFactory` | Extracts `ItemGroupKey` attributes (with a zero-list fast path for 2-ingredient meals, zero-allocation fast path for non-books, zero-reflection .NET 10 `[UnsafeAccessor]` field reads with `MissingFieldException` fallback for book doers, and zero-boxing `Dictionary` enumeration) and classifies perishable items (`CompRottable` / `CompTemperatureDamaged`) from `Thing`s. |
 | `BookAttributeSignatureBuilder` | Builds canonical, collision-free, order-independent signatures for `Book` and `CompReadable` attributes. |
@@ -401,6 +405,7 @@ Opening via **Check Contents** displays a non-pausing, draggable, resizable RimW
 | `QuantityResolver` | Pure domain helper for digit sanitization and 1-stack-clamped retrieval quantity resolution. |
 | `BuildingStatPolicy` | Pure domain policy hiding `MaxHitPoints` for HP-less `ArchoStorage` definitions. |
 | `DynamicStackLimitCoordinator<TDef>` | Thread-safe, reference-counted coordinator temporarily elevating `ThingDef.stackLimit` around oversized item lifecycle hooks. |
+| `StackMergePolicy` | Pure domain policy validating `VirtualMergeCap` merge counts and computing overflow-free weighted-average hit points via `BigInteger` arithmetic (`MergeHitPointsState`). |
 | `StoredThingGizmoPolicy` | Thread-local suppression scope policy hiding stored-item `SlotGroup.HeldThings` and `Command_SelectStorage` gizmos during `GetGizmos()`. |
 | `ISidearmBridge` / `ReflectionSidearmBridge` / `SidearmDelegateCompiler` | Soft-dependency adapter (single-pass startup assembly scan, safe fallback ordering) and Expression-Tree delegate compiler supporting Simple Sidearms and Simple Sidearms - Reworked with zero compile-time dependency or runtime reflection overhead. |
 | `JobDriver_ArchoStorageEquipBase` / `JobDriver_EquipFromStorage` / `JobDriver_EquipSidearmFromStorage` | Job drivers that reserve 1 unit, walk to storage, extract on arrival, equip/wear or assign as sidearm, and fall back via shared null-safe `DropFallback`. |
@@ -439,7 +444,7 @@ On `Scribe.mode == LoadSaveMode.PostLoadInit`:
 
 ## 5.1 Automated Unit Tests (`ArchoStorage.Tests`)
 
-Pure C# domain, policy, and compiler logic is decoupled from RimWorld runtime dependencies and verified via `dotnet test` (`Microsoft.Testing.Platform`, MSTest 4.5.3, CI in `.github/workflows/test.yml`, 89 tests across 13 test classes using shared `TestFileLocator`):
+Pure C# domain, policy, and compiler logic is decoupled from RimWorld runtime dependencies and verified via `dotnet test` (`Microsoft.Testing.Platform`, MSTest 4.5.3, CI in `.github/workflows/test.yml`, 97 tests across 14 test classes using shared `TestFileLocator`):
 - `BookAttributeSignatureBuilderTests`: Verifies canonical signature generation, order independence, `-0f`/`NaN` normalization, delimiter collision safety, concurrency safety, and that `ItemGroupKeyFactory` uses `[UnsafeAccessor]` instead of `System.Reflection`.
 - `BuildingStatPolicyTests`: Verifies `MaxHitPoints` hiding policy and validates `Buildings_ArchoStorage.xml` attributes (`thingClass`, `useHitPoints = false`, no `MaxHitPoints`/`damageData`, allows `Buildings`, disallows `Plants` and `ArchoStorage_Core`).
 - `DynamicStackLimitCoordinatorTests`: Verifies no-op within limit, elevation/restoration, nested scope depth tracking, and 16-thread concurrency safety.
@@ -450,6 +455,7 @@ Pure C# domain, policy, and compiler logic is decoupled from RimWorld runtime de
 - `RefrigerationControllerTests`: 0W when switch OFF; fixed 1,200W when ON; brownout suspends refrigeration and prevents oscillation until generation surplus `>= 1200`; despawned/disconnected suspension, atomic `TrySetSwitchEnabled`, and concurrency safety.
 - `SearchRefreshCoordinatorTests`: Verifies combined game-tick + real-time throttling, `None` / `CountsOnly` / `FullRebuild` classification, clock-rewind handling, and thread safety.
 - `SidearmDelegateCompilerTests`: Verifies Expression-Tree compilation of 2/3/4-arg equip methods, 2/3-arg `CanCarrySidearm` checks, null-safe `CompSidearmMemory` notifications, and thread safety.
+- `StackMergePolicyTests`: Verifies `BigInteger`-based `ComputeMergedHitPoints` across 32-bit/64-bit integer overflow and `double` precision boundaries, clamping, `CanMergeCounts` `VirtualMergeCap` enforcement, `MergeHitPointsState` resolution, concurrency safety, and source-level verification of merge call sites and `Thing.TryAbsorbStack` Harmony patches.
 - `StorageCatalogTests`: Stackable virtual merging and clamped extraction, 4-cell `RegisterPlacedItem` (including cross-key re-indexing) + `SyncBucketFromLiveItems`, atomic `TryReindexItem` (including concurrent reader consistency without transient zero dips), `TryCopyBucketItems`, `ComputeEvenCellCounts` / `FillEvenCellCounts`, reverse `_itemKeys` index, `Version` / `StructureVersion` tracking, 50,000 non-stackable insert/remove performance benchmark, `VirtualReservation` clamping/release/operators, `HasActiveReservations`, atomic `GetAvailableCountForJob` / `GetReservableStackCountForJob`, `ExtractForTrade`, and concurrent operations.
 - `StorageOwnershipPolicyTests`: Verifies storable item candidacy rules, `TryGetInnerInteractableThingOwner` suppression, `ReservationManager.Release` forwarding policy, minifiable XML configuration, and source-level patch guardrails.
 - `StoredThingGizmoPolicyTests`: Verifies thread-local suppression scope nesting, underflow safety, `SlotGroup.HeldThings` suppression scope, and `Command_SelectStorage` filtering.

@@ -175,7 +175,7 @@ namespace ArchoStorage.Core
         else
         {
           Thing? target = FindSmallestStackable(slots, exclude: item);
-          if (target != null && target.CanStackWith(item) && target.TryAbsorbStack(item, respectStackLimit: false))
+          if (ArchoStorageStackUtility.TrySafeAbsorbStack(target, item))
           {
             continue;
           }
@@ -329,9 +329,9 @@ namespace ArchoStorage.Core
 
       // All 4 cells already hold a stack of this key: absorb into the smallest stack beyond stackLimit.
       Thing? smallest = FindSmallestStackable(slots, exclude: incoming);
-      if (smallest != null && smallest.CanStackWith(incoming) && smallest.TryAbsorbStack(incoming, respectStackLimit: false))
+      if (ArchoStorageStackUtility.TrySafeAbsorbStack(smallest, incoming))
       {
-        HideItemVisualsOnMap(smallest, map);
+        HideItemVisualsOnMap(smallest!, map);
         return;
       }
 

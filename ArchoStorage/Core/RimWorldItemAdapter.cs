@@ -27,14 +27,9 @@ namespace ArchoStorage.Core
     /// <inheritdoc />
     public bool TryMergeUnlimited(Thing target, Thing incoming)
     {
-      if (target == null || incoming == null || target == incoming)
-      {
-        return false;
-      }
-
       // Bypass vanilla stackLimit internally so e.g. 50,000 stackable items
-      // collapse into a single in-memory Thing entity.
-      return target.TryAbsorbStack(incoming, respectStackLimit: false);
+      // collapse into a single in-memory Thing entity without HitPoints overflow.
+      return ArchoStorageStackUtility.TrySafeAbsorbStack(target, incoming);
     }
 
     /// <inheritdoc />

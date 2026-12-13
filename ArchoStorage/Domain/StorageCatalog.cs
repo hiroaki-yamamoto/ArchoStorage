@@ -137,8 +137,6 @@ namespace ArchoStorage.Domain
   /// <typeparam name="TItem">Item entity type.</typeparam>
   public sealed class StorageCatalog<TItem> where TItem : notnull
   {
-    private const int VirtualMergeCap = 1_000_000_000;
-
     private sealed class Bucket
     {
       public Bucket(ItemGroupKey key, double unitMarketValue, int stackLimit, bool isPerishable)
@@ -1430,7 +1428,7 @@ namespace ArchoStorage.Domain
       {
         TItem tail = bucket.Items[^1];
         int tailCount = _adapter.GetStackCount(tail);
-        if (tailCount <= VirtualMergeCap - count)
+        if (StackMergePolicy.CanMergeCounts(tailCount, count))
         {
           absorbed = _adapter.TryMergeUnlimited(tail, item);
         }

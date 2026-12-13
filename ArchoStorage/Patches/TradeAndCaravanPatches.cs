@@ -1,4 +1,5 @@
 using ArchoStorage.Core;
+using ArchoStorage.Domain;
 using HarmonyLib;
 using RimWorld;
 using Verse;
@@ -74,19 +75,93 @@ namespace ArchoStorage.Patches
     }
 
     /// <summary>
-    /// Keeps <see cref="Building_ArchoStorage"/> catalog totals synchronized when
-    /// external code merges into an item resting on a storage cell.
+    /// Protects items stored inside <see cref="Building_ArchoStorage"/> from 32-bit
+    /// integer overflow during <see cref="Thing.TryAbsorbStack"/> by precomputing the
+    /// exact <see cref="System.Numerics.BigInteger"/> weighted-average hit points and
+    /// blocking invalid or over-cap merges.
+    /// </summary>
+    [HarmonyPatch(typeof(Thing), nameof(Thing.TryAbsorbStack))]
+    [HarmonyPrefix]
+    [HarmonyPriority(Priority.Last)]
+    public static bool Thing_TryAbsorbStack_Prefix(
+      Thing __instance,
+      Thing other,
+      bool respectStackLimit,
+      ref bool __result,
+      out StackMergePolicy.MergeHitPointsState __state)
+    {
+      __state = default;
+
+      if (!ArchoStorageStackUtility.IsStoredInArchoStorage(__instance)
+        || other == null
+        || !__instance.CanStackWith(other))
+      {
+        return true;
+      }
+
+      int numToTake = ThingUtility.TryAbsorbStackNumToTake(__instance, other, respectStackLimit);
+      if (numToTake <= 0)
+      {
+        if (respectStackLimit)
+        {
+          // Prevent negative absorption when external callers invoke TryAbsorbStack(..., true)
+          // on an oversized stored stack where def.stackLimit - stackCount < 0.
+          __result = false;
+          return false;
+        }
+
+        return true;
+      }
+
+      if (!StackMergePolicy.CanMergeCounts(__instance.stackCount, numToTake))
+      {
+        __result = false;
+        return false;
+      }
+
+      if (__instance.def != null && __instance.def.useHitPoints)
+      {
+        __state = StackMergePolicy.CreateMergeHitPointsState(
+          useHitPoints: true,
+          __instance.HitPoints,
+          __instance.stackCount,
+          other.HitPoints,
+          numToTake,
+          __instance.MaxHitPoints);
+      }
+
+      return true;
+    }
+
+    /// <summary>
+    /// Restores <see cref="System.Numerics.BigInteger"/>-computed hit points on stored items
+    /// after <see cref="Thing.TryAbsorbStack"/> executes and keeps <see cref="Building_ArchoStorage"/>
+    /// catalog totals synchronized when external code merges into a stored cell item.
     /// </summary>
     [HarmonyPatch(typeof(Thing), nameof(Thing.TryAbsorbStack))]
     [HarmonyPostfix]
-    public static void Thing_TryAbsorbStack_Postfix(Thing __instance, bool __result)
+    [HarmonyPriority(Priority.First)]
+    public static void Thing_TryAbsorbStack_Postfix(
+      Thing __instance,
+      bool __result,
+      StackMergePolicy.MergeHitPointsState __state)
     {
-      if (!__result)
+      bool countMutated = false;
+
+      if (__instance.def != null
+        && __instance.def.useHitPoints
+        && StackMergePolicy.TryResolveCorrectedHitPoints(
+          in __state,
+          __instance.stackCount,
+          __instance.MaxHitPoints,
+          out int correctedHp))
       {
-        return;
+        countMutated = true;
+        __instance.HitPoints = correctedHp;
       }
 
-      if (MapComponent_ArchoStorageRegistry.TryGetOwningStorage(__instance, __instance.Map, out Building_ArchoStorage? storage)
+      if ((__result || countMutated)
+        && MapComponent_ArchoStorageRegistry.TryGetOwningStorage(__instance, __instance.Map, out Building_ArchoStorage? storage)
         && storage != null)
       {
         storage.NotifyMapItemStackMutated(__instance);
